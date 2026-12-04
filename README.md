@@ -163,6 +163,7 @@ host. CI runs `check-ci` on Linux x86_64/aarch64 and `check` on macOS.
 | [Install](docs/guides/install.md) | Nix, NixOS module, AppImage, deb, tarball, macOS viewer |
 | [Recording permissions](docs/guides/capture-permissions.md) · [Flight recorder](docs/guides/flight-recorder.md) | `setcap`, daemon, retention, bundles |
 | [top & why](docs/guides/top-why.md) · [Compare in CI](docs/guides/compare-ci.md) | live ranking, root cause, regression gates |
+| [Lab mode](docs/guides/lab.md) | VM scenarios, guest mutations, eBPF, branch A/B |
 | [Architecture](docs/architecture/overview.md) · [Events](docs/architecture/events.md) · [Raw segment](docs/architecture/raw-segment-v1.md) · [Retention](docs/architecture/retention.md) | internals |
 | [Safety invariants](docs/safety/invariants.md) · [Maintaining](docs/maintaining.md) | contract, gates, release checklist |
 | [Linux](docs/platforms/linux.md) · [macOS viewer](docs/platforms/macos-viewer.md) · [Design contract](DESIGN.md) · [xsui](lib/xsui/README.md) | platform and viewer |
