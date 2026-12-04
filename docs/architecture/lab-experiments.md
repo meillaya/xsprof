@@ -161,8 +161,10 @@ REFUSE, never a silent fallback.
 - schema and unit tests in `check`; scenario fixtures under `fixtures/lab/`;
 - `lab-smoke`, KVM only: `lab run` on the mutation and bpf fixtures and one
   `lab ab` case, with evidence/branches/compare assertions;
-- replay lane, no KVM: unkernel runs `xsprof why` on a fixture in Debian
-  aarch64; this is the portable CI lane;
+- replay lane, no KVM: `qa/unkernel_replay.sh` cross-builds the aarch64 CLI and
+  runs `why` and `metrics` on a fixture in Debian 13 aarch64 under unkernel,
+  asserting canonical bytes against the expected report; this is the portable
+  CI lane;
 - `no_host_mutation.sh` extends to record rows (`host_mutation=false`) and lab
   rows (`guest_mutation=true`).
 

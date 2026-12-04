@@ -82,6 +82,41 @@ the child, and the child records the branch window. Both VMs are deleted, child
 first. Evidence keeps both windows, both incident bundles, `lab/branches.jsonl`,
 the branch mutation ledger, and a standard `xsprof/compare/v1` report.
 
+## Portable replay (no KVM)
+
+`qa/unkernel_replay.sh` runs the aarch64 CLI and the canonical analysis inside
+Debian 13 aarch64 under [unkernel](https://github.com/pithings/unkernel), a
+Linux kernel compiled to WebAssembly. It needs no `/dev/kvm` and no container
+runtime; Node 24 with WebAssembly JSPI does the work.
+
+```sh
+UNKERNEL_DIR=/path/to/unkernel sh qa/unkernel_replay.sh
+```
+
+The gate cross-builds the CLI with the release flags (`-Doptimize=ReleaseSafe
+-Dcpu=baseline -Dtarget=aarch64-linux-gnu`), boots the Debian image the
+checkout's release pins, mounts this repository read-only and a scratch
+directory read-write over 9p, and runs `xsprof version`, `why --json`, `why`,
+and `metrics --json` on `fixtures/ui/latency-mixed.ndjson` inside the guest.
+It asserts the guest bytes are canonical wire with the fixture's expected
+report (50 events, `render:4300 -> dispatcher:4100` at 2 ms, dispatcher p95
+2 ms, the seven rule states), so a portable build that silently changes the
+analysis fails instead of passing on exit status alone.
+
+Exit 0 is PASS, 1 FAIL, and 2 SKIP with a reason: no Node 24 with JSPI, no
+unkernel checkout or bundle, no Debian image and no network. `UNKERNEL_DIR`
+names the checkout (the gate also looks in the usual lab locations),
+`UNKERNEL_DISTRO_IMAGE` names an image file, `XSPROF_AARCH64_BIN` reuses a
+prebuilt aarch64 CLI, `UNKERNEL_TIMEOUT` bounds the guest run, and
+`UNKERNEL_NO_FETCH=1` refuses the one-time image download. The exact log path
+is printed; it holds the guest console, the guest facts, and both canonical
+reports.
+
+The lane is opt-in and not part of `check` or `check-ci` (network, Node 24,
+and the image on first use). It proves the binary and the analysis are
+portable; it does not exercise the capture path. Tracefs, eBPF, and the smolvm
+VM still need KVM and `qa/lab_smoke.sh`.
+
 ## Refusals
 
 Every missing piece is an explicit refusal with a reason, never a silent
