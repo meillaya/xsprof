@@ -2,16 +2,17 @@
 
 ## Project
 
-`xsprof` is a **trust-first Linux scheduler flight recorder with an optional
-native viewer**. The shipped core is the read-only capture path, the bounded
-compact-segment recorder, and the canonical evidence tooling; the viewer
-(`xsui` + `src/app/design`) is an optional, frozen consumer of the same data.
-Linux is the capture platform. macOS is a viewer-only platform (no perf
-backend) and is never published as a release artifact.
+`xsprof` is a **trust-first Linux evidence tool with two modes**. Record mode is
+the read-only capture path, the bounded compact-segment recorder, and the
+canonical evidence tooling; the viewer (`xsui` + `src/app/design`) is an
+optional, frozen consumer of the same data. Lab mode runs a Linux VM (smolvm)
+where declared mutations and eBPF are legal, and writes the same canonical
+evidence plus a mutation ledger and guest facts. The design is
+`docs/architecture/lab-experiments.md`.
 
-There is no browser, WASM, HTTP, or server surface. The lab/experiment lane and
-its schemas were removed; do not reintroduce them. Historical material lives in
-`docs/history/`.
+Linux is the capture platform. macOS is a viewer-only platform (no perf
+backend) and is never published as a release artifact. There is no browser,
+WASM, HTTP, or server surface.
 
 ## Hard rules
 
@@ -23,15 +24,25 @@ its schemas were removed; do not reintroduce them. Historical material lives in
 - **No C shims.** `@cImport` is removed in 0.17 and must not be reintroduced.
   System APIs are hand-written `extern`/`extern "c"` declarations, `std.DynLib`
   (`dlopen`), or the Objective-C runtime. No `.c`/`.m` files.
-- **Read-only host.** Never add a path that mutates scheduler/memory policy,
-  writes `/proc` or `/sys`, or auto-applies an advisor recommendation. Every
-  serialized record keeps `host_mutation=false`. BPF stays VM-marker-gated and
-  host-refused.
+- **Read-only outside the VM.** Record mode never mutates scheduler or memory
+  policy, writes `/proc` or `/sys`, or auto-applies an advisor recommendation;
+  every serialized record keeps `host_mutation=false`. Lab mode mutates only
+  inside its VM, only through the scenario allowlist, and every lab record
+  carries `guest_mutation=true` with its mutation ids.
+- **BPF is guest-only.** Host BPF loading stays refused. Inside the lab VM,
+  bpftrace scripts and libbpf objects are allowed; program hashes and verifier
+  output are evidence.
 - **No privilege escalation.** Capability probes return READY/DEGRADED/SKIP/
   REFUSE with a reason; they never elevate or suggest elevation.
-- **No new runtime dependencies.** Build with Zig std + system frameworks.
-  `libbpf` may be loaded with `dlopen` for the VM-only BPF gate. Bundled fonts
-  and the glyph atlas are assets with licenses, not code dependencies.
+- **No runtime dependencies in record mode.** Build with Zig std and system
+  frameworks. Lab backends are optional and capability-detected: smolvm is
+  invoked as a process and `libbpf` may be loaded with `dlopen` inside the guest
+  agent. A missing backend is REFUSE with a reason.
+- **No container runtime.** The lab never uses podman, docker, or a container
+  image build path. smolvm boots microVMs directly.
+- **Pinned lab kernel.** The lab VM runs the libkrunfw build from `lab/kernel/`
+  with the committed config additions. Never substitute the host kernel, and
+  never accept the stock libkrunfw when the guest lacks `/sys/kernel/tracing`.
 - **No window in automated work.** Agents and tests use `xsprof snapshot`,
   `xsui.Tester`, or offscreen renderers. Never open, activate, capture, or
   synthesize input into a real window/screen.
@@ -105,6 +116,11 @@ runtime dependencies.
   incident bundles, advisor.
 - `src/cli/`, `src/main.zig` — dispatch only; visible verbs are the operator
   surface, automation verbs are listed by `help --all`.
+- `src/lab/`, `src/guest/` — lab mode: scenario model, smolvm backend, mutation
+  ledger, evidence. The guest agent reuses `src/capture/` and `src/core/` and
+  runs only inside the VM.
+- `lab/kernel/` — libkrunfw config diff, build recipe, and expected sha256 for
+  the lab VM kernel. The built library is a release asset, not tracked.
 - `src/tui/` — bounded ANSI views (`watch`, dashboard) for SSH/headless use.
 - `lib/xsui/` — standalone native UI package (CPU rasterizer + Metal/GL
   backends + fonts/shaders). It has no profiler or OS imports; `xsprof` uses it
@@ -135,10 +151,11 @@ runtime dependencies.
 
 ## Current phase
 
-Brownfield repositioning: the flight recorder and its evidence tooling are the
-product, the viewer is optional and frozen, and the repository was dieted to a
-small tracked tree (no evidence/media/vendor corpora). Docs describe the
-target state and gate tiers above; when code and docs disagree, stop and fix
-the smaller error — this repository treats stale claims as bugs. Re-run
+Pivot in progress: record mode and its evidence tooling stay the trust floor,
+and lab mode adds the VM where experiments mutate and trace. The viewer stays
+optional and frozen until `ui-spec/v2`. The repository stays dieted to a small
+tracked tree (no evidence/media/vendor corpora). Docs describe the target state
+and gate tiers above; when code and docs disagree, stop and fix the smaller
+error, because this repository treats stale claims as bugs. Re-run
 `./tools/zig build check` after any behavior change; `check-ci` before a
 release.

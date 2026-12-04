@@ -60,6 +60,27 @@ pub fn build(b: *std.Build) void {
     }
     b.installArtifact(exe);
 
+    // The lab VM's capture agent: a static x86_64-linux-musl binary mounted
+    // into the guest by `xsprof lab run`. It reuses src/capture and src/core
+    // and is never committed (zig-out is generated).
+    const guest_target = b.resolveTargetQuery(.{
+        .cpu_arch = .x86_64,
+        .os_tag = .linux,
+        .abi = .musl,
+    });
+    const guest_mod = b.createModule(.{
+        .root_source_file = b.path("src/guest.zig"),
+        .target = guest_target,
+        .optimize = .ReleaseSafe,
+    });
+    const guest_exe = b.addExecutable(.{
+        .name = "xsprof-guest",
+        .root_module = guest_mod,
+    });
+    b.installArtifact(guest_exe);
+    const guest_step = b.step("guest", "Build the static lab guest agent");
+    guest_step.dependOn(&guest_exe.step);
+
     const run_step = b.step("run", "Run xsprof");
     const run_cmd = b.addRunArtifact(exe);
     run_cmd.step.dependOn(b.getInstallStep());

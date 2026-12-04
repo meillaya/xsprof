@@ -56,6 +56,11 @@ pub const export_cmd = @import("cli/export_cmd.zig");
 pub const design_model = @import("app/design/model.zig");
 pub const design_view = @import("app/design/view.zig");
 pub const design_derive = @import("app/design/derive.zig");
+pub const lab_scenario = @import("lab/scenario.zig");
+pub const lab_backend = @import("lab/backend.zig");
+pub const lab_smolvm = @import("lab/smolvm.zig");
+pub const lab_evidence = @import("lab/evidence.zig");
+pub const lab_run = @import("lab/run.zig");
 
 test {
     // Pull the declarations into the test compilation unit so their tests run.
@@ -110,4 +115,9 @@ test {
     _ = design_model;
     _ = design_view;
     _ = design_derive;
+    _ = lab_scenario;
+    _ = lab_backend;
+    _ = lab_smolvm;
+    _ = lab_evidence;
+    _ = lab_run;
 }

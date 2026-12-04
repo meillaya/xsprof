@@ -33,6 +33,7 @@ const observe_cmd = @import("observe_cmd.zig");
 const verify_cmd = @import("verify_cmd.zig");
 const validate_cmd = @import("validate_cmd.zig");
 const exit_mod = @import("exit.zig");
+const lab_cmd = @import("lab_cmd.zig");
 const registry = @import("registry.zig");
 const help = @import("help.zig");
 
@@ -303,6 +304,7 @@ fn dispatch(ctx: Context, handler: registry.Handler) !Exit {
         .help => cmdHelp(ctx.io, ctx.allocator, ctx.args, ctx.out, ctx.err),
         .history => history_cmd.cmdHistory(ctx.io, ctx.allocator, ctx.env, ctx.args, ctx.out, ctx.err),
         .incident => incident_cmd.cmdIncident(ctx.io, ctx.allocator, ctx.env, ctx.args, ctx.out, ctx.err),
+        .lab => lab_cmd.cmdLab(ctx.io, ctx.allocator, ctx.env, ctx.args, ctx.out, ctx.err),
         .metrics => analysis_cmd.cmdMetrics(ctx.io, ctx.allocator, ctx.args, ctx.out, ctx.err),
         .perf_import => analysis_cmd.cmdImport(ctx.io, ctx.allocator, ctx.args, ctx.out, ctx.err),
         .preflight => cmdPreflight(ctx.io, ctx.allocator, ctx.args, ctx.out, ctx.err),

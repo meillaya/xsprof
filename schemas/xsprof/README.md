@@ -3,8 +3,8 @@
 Canonical namespace: `xsprof/*`. Every document here is a JSON Schema
 (draft 2020-12 subset) for one canonical wire contract. The legacy
 `zig-scheduler/*` schemas live on `archive/cpp-0.1.0` and are not served by this
-rewrite; the lab/experiment schemas (`lab-scenario.v1`, `lab-run.v1`) were
-removed with the lab lane and must not be reintroduced.
+rewrite. `lab-scenario.v1` is the M0 lab scenario contract; `lab-run.v1` stays
+absent until the lab run document is part of the wire.
 
 ## Canonical `$id` and structure
 
@@ -68,6 +68,7 @@ boundary, and every record carries `host_mutation=false`.
 | `incident-result.v1.schema.json` | Incident command result |
 | `incident-summary.v1.schema.json` | Incident bundle summary |
 | `journal.v1.schema.json` | Legacy wrapped journal |
+| `lab-scenario.v1.schema.json` | Lab scenario (VM, workload, capture, allowlisted mutations) |
 | `metrics.v1.schema.json` | Metrics, tasks, CPUs, wakeup pairs, ordering |
 | `preflight.v1.schema.json` | Host facts/capability snapshot |
 | `pressure.v1.schema.json` | PSI CPU/memory/IO stall counters |

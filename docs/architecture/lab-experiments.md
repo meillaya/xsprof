@@ -1,0 +1,155 @@
+# Lab experiments
+
+Status: proposed product decision, 2026-12-03.
+
+`xsprof` records one host read-only. That answers "what happened". It cannot
+answer "what changes if". Scheduler, memory, and eBPF work needs a machine you
+can break, and a record that survives the breaking.
+
+Lab mode adds that machine without weakening record mode: a Linux VM, declared
+mutations, full eBPF, and the same canonical evidence. The host stays read-only.
+
+## Two modes
+
+| Mode | Machine | Mutation | Evidence |
+|---|---|---|---|
+| record | this host | forbidden | canonical event stream, incident bundle |
+| lab | a VM | declared, guest only | event stream plus mutation ledger and guest facts |
+
+A lab record keeps `host_mutation=false` and adds `guest_mutation=true` with the
+mutation ids it belongs to. There is no third mode and no implicit mutation.
+
+## Backends
+
+- **smolvm 1.38.3** (libkrun, KVM) is the primary backend. Verified on the
+  CachyOS host: boot, `machine exec`, live host mounts, named machines, and the
+  create/start/exec/delete lifecycle.
+- **unkernel** is the portable replay backend. Verified: the real
+  `xsprof 0.7.0` aarch64 release runs in its Debian guest and produces the same
+  causal `why` report from a fixture, with a 9p host mount.
+- No podman, docker, or container image build path. smolvm boots microVMs
+  directly.
+
+## Lab kernel
+
+The stock libkrunfw guest kernel has `CONFIG_BPF_SYSCALL` and
+`CONFIG_PERF_EVENTS`, but `CONFIG_FTRACE` and `CONFIG_DEBUG_FS` are not set, so
+there is no tracefs and no sched tracepoint. `bpftrace` fails with
+`Error reading events from /sys/kernel/tracing/available_events`.
+
+The lab kernel is the pinned libkrunfw build with these options added on top of
+Linux 6.18.60: FTRACE, FUNCTION_TRACER, DYNAMIC_FTRACE, TRACEPOINTS,
+EVENT_TRACING, DEBUG_FS, KPROBES, KPROBE_EVENTS, UPROBES, UPROBE_EVENTS,
+KRETPROBES, FTRACE_SYSCALLS, BPF_EVENTS, BPF_LSM, BPF_JIT, STACKTRACE.
+`CONFIG_LSM` keeps `bpf`.
+
+Verification on 2026-12-03: the guest reports `/sys/kernel/tracing`, the kernel
+registers the mount points from `tracefs_init` and `debugfs_init`, and a three
+second `bpftrace` sample of `tracepoint:sched:sched_switch` filled a per-comm
+map while a host directory mounted read-write carried a file both ways.
+
+The recipe, the config diff, and the expected sha256 live in `lab/kernel/`. The
+built library is a release asset, not a tracked file, because the repository
+size budget forbids it. smolvm loads it through `SMOLVM_LIB_DIR`, which must
+contain `libkrun.so` and `libkrunfw.so.5` by name. A missing name makes smolvm
+fall back to its stock kernel silently, so the lab refuses when the guest has no
+`/sys/kernel/tracing` mount point.
+
+## Scenario file
+
+`xsprof/lab-scenario/v1`, canonical JSON, validated like every other wire
+schema:
+
+```json
+{
+  "schema": "xsprof/lab-scenario/v1",
+  "vm": {"image": "alpine", "cpus": 4, "memory_mib": 4096},
+  "workload": {"argv": ["sh", "-c", "sleep 30"], "seconds": 30},
+  "capture": {"tracepoints": ["sched/sched_switch", "sched/sched_wakeup"]},
+  "mutations": [
+    {"id": "m1", "kind": "sysctl", "key": "kernel.sched_rr_timeslice_ms", "value": "200"}
+  ],
+  "assert": {"max": {"offcpu.p95_us": 5000}}
+}
+```
+
+`xsprof lab run scenario.json` boots the VM, snapshots it, applies the
+mutations, runs the workload, captures, and writes the evidence bundle.
+
+## Session protocol
+
+- Control: `smolvm machine exec`.
+- Evidence: a host directory mounted into the guest. The guest agent writes
+  canonical NDJSON and a result file, then exits. No socket is required for the
+  first cut.
+- Guest agent: a static Zig binary built from `src/guest/`, reusing
+  `src/capture/` and `src/core/`. It runs as root inside the VM.
+
+## Mutations
+
+Allowlisted only:
+
+- `kernel.sched_*` and `vm.*` sysctls, by exact key and value;
+- cgroup v2 knobs on the workload's cgroup;
+- module load from the image, by module name;
+- BPF attach and detach by program id.
+
+Each entry records id, kind, target, before, after, command sha256, result, and
+rollback. The VM is snapshotted before the first mutation; a failed run restores
+the snapshot unless `keep_vm` is set.
+
+## eBPF
+
+Tracepoints, kprobes, and uprobes from `bpftrace` scripts or libbpf objects. The
+guest agent records program sha256, verifier output, attach point, and the event
+stream. Evidence gains `xsprof/bpf-event/v1` rows. LSM hooks come after the
+first release, with a dedicated scenario.
+
+## Evidence
+
+The existing incident bundle plus:
+
+- `lab/guest.json`: kernel, cmdline, image digest, capabilities, tracefs proof;
+- `lab/mutations.jsonl`: the ledger;
+- `lab/bpf/`: programs, verifier output, events;
+- `lab/scenario.json`: the canonical scenario that produced the run.
+
+No guest evidence is accepted without the lab kernel marker. A stock kernel is
+REFUSE, never a silent fallback.
+
+## Refusal states
+
+- no KVM: REFUSE with the reason;
+- smolvm missing or unsupported: REFUSE;
+- stock kernel, no `/sys/kernel/tracing` mount point: REFUSE;
+- tracefs present but `sched_switch` absent: REFUSE;
+- mutation outside the allowlist: REFUSE before boot.
+
+## Gates
+
+- schema and unit tests in `check`; scenario fixtures under `fixtures/lab/`;
+- `lab-smoke`, KVM only: one scenario, one mutation, evidence assertions;
+- replay lane, no KVM: unkernel runs `xsprof why` on a fixture in Debian
+  aarch64; this is the portable CI lane;
+- `no_host_mutation.sh` extends to record rows (`host_mutation=false`) and lab
+  rows (`guest_mutation=true`).
+
+## Milestones
+
+- **M0** (two weeks): `lab run` command, scenario v1, smolvm backend, one
+  sysctl mutation, evidence bundle.
+- **M1** (four weeks): eBPF lane, checkpoint and branch A/B, `lab-smoke` gate.
+- **M2** (six weeks): unkernel replay lane, docs, Lab route in the viewer under
+  `ui-spec/v2`, release 0.8.
+- **M3**: LSM hooks, BTF and CO-RE, threat model, benchmarks, 1.0.
+
+## Out of scope
+
+Writing a VMM, container runtimes, a cloud service, and a viewer rewrite.
+
+## Open decisions
+
+- Scenario encoding: canonical JSON only, or TOML for hand editing.
+- Evidence transport for M0: file at exit, or a streamed channel over the
+  mounted directory.
+- Lab kernel delivery: release asset (default) or built on demand.

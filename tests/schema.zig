@@ -15,8 +15,8 @@
 //!     -Mroot=tests/schema.zig -Mxsprof-schema=src/core/schema.zig
 //!
 //! Keep the registry explicit: adding/removing a schema or a wire sample must
-//! be a visible edit here. `lab-run.v1`/`lab-scenario.v1` are intentionally
-//! absent because the lab surface was removed from the product.
+//! be a visible edit here. `lab-scenario.v1` is the M0 lab contract; its
+//! fixture is validated here and its runtime form by `src/lab/scenario.zig`.
 
 const std = @import("std");
 const schema = @import("xsprof-schema");
@@ -43,6 +43,7 @@ const schema_files = [_]SchemaFile{
     .{ .file = "incident-result.v1.schema.json", .contract = "xsprof/incident-result/v1" },
     .{ .file = "incident-summary.v1.schema.json", .contract = "xsprof/incident-summary/v1" },
     .{ .file = "journal.v1.schema.json", .contract = "xsprof/journal/v1" },
+    .{ .file = "lab-scenario.v1.schema.json", .contract = "xsprof/lab-scenario/v1" },
     .{ .file = "metrics.v1.schema.json", .contract = "xsprof/metrics/v1" },
     .{ .file = "preflight.v1.schema.json", .contract = "xsprof/preflight/v1" },
     .{ .file = "pressure.v1.schema.json", .contract = "xsprof/pressure/v1" },

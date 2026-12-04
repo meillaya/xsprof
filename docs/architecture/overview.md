@@ -1,9 +1,10 @@
 # Architecture overview
 
-`xsprof` is a trust-first Linux scheduler flight recorder. The core (capture,
-recorder, analysis, evidence) is independent of the optional viewer (`xsui` plus
-`src/app/design`), which consumes the same data. There is no browser/WASM/
-HTTP/server surface.
+`xsprof` is a trust-first Linux evidence tool with two modes. Record mode is the
+read-only capture path, the recorder, analysis, and evidence; lab mode runs
+Linux in a VM (smolvm) where declared mutations and eBPF are legal. Both write
+the same canonical evidence, and the optional viewer (`xsui` plus
+`src/app/design`) consumes it. There is no browser/WASM/HTTP/server surface.
 
 ```
 perf_event_open / tracefs / /proc / /sys / cgroup / PSI      (read-only)
@@ -37,9 +38,12 @@ perf_event_open / tracefs / /proc / /sys / cgroup / PSI      (read-only)
 | Viewer app | `src/app/design/` | optional, frozen viewer routes over stream/analysis |
 | Platform | `src/platform/` | macOS AppKit, Linux X11/GLX, native effect execution, headless smokes |
 | CLI | `src/cli/`, `src/main.zig` | dispatch only; operator surface + hidden automation verbs |
+| Lab | `src/lab/`, `src/guest/` | smolvm VM, scenario, mutation ledger, evidence; mutation is guest-only |
 
-The lab/experiment lane, the legacy five-screen app, and the browser surface
-were removed; historical material is in [`docs/history/`](../history/README.md).
+The legacy five-screen app and the browser surface were removed. Lab mode
+returns as a VM backend; see
+[lab-experiments.md](lab-experiments.md). Historical material is in
+[`docs/history/`](../history/README.md).
 
 ## Data model and formats
 

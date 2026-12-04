@@ -27,6 +27,7 @@ pub const Group = enum {
     capture,
     recorder,
     analysis,
+    lab,
     host_safety,
 
     /// Human-facing help heading.
@@ -36,6 +37,7 @@ pub const Group = enum {
             .capture => "CAPTURE",
             .recorder => "RECORDER",
             .analysis => "ANALYSIS",
+            .lab => "LAB",
             .host_safety => "HOST / SAFETY",
         };
     }
@@ -47,12 +49,13 @@ pub const Group = enum {
             .capture => "capture",
             .recorder => "recorder",
             .analysis => "analysis",
+            .lab => "lab",
             .host_safety => "host_safety",
         };
     }
 };
 
-pub const groups = [_]Group{ .console, .capture, .recorder, .analysis, .host_safety };
+pub const groups = [_]Group{ .console, .capture, .recorder, .analysis, .lab, .host_safety };
 
 /// Identifier the dispatch switch in `root.zig` matches on. Adding a command
 /// without handling its handler is a compile error.
@@ -71,6 +74,7 @@ pub const Handler = enum {
     help,
     history,
     incident,
+    lab,
     metrics,
     perf_import,
     preflight,
@@ -381,6 +385,23 @@ pub const commands = [_]Command{
         \\
         ,
         .handler = .timeline,
+    },
+    // LAB
+    .{
+        .name = "lab",
+        .group = .lab,
+        .visible = true,
+        .summary = "VM experiments: scenario, mutation, capture",
+        .usage =
+        \\xsprof lab run SCENARIO --out DIR
+        \\Boot the smolvm VM with the pinned lab kernel, apply the scenario's
+        \\allowlisted sysctl mutation inside the guest, record one window,
+        \\restore the sysctl, and write the incident bundle plus lab evidence.
+        \\Refuses without /dev/kvm, smolvm 1.38.x, the lab kernel, or the guest
+        \\agent. XSPROF_SMOLVM, XSPROF_LAB_KERNEL_LIB, XSPROF_LAB_GUEST_BIN.
+        \\
+        ,
+        .handler = .lab,
     },
     // HOST / SAFETY
     .{

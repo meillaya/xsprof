@@ -1,0 +1,139 @@
+//! Canonical lab evidence files: scenario.json, guest.json, mutations.jsonl,
+//! and the copied window. Every document uses the core canonical writer
+//! (keys strictly ascending, compact separators); integers stay integers and
+//! sysctl values stay strings. The incident bundle files are written by
+//! `src/incident/bundle.zig`'s window path, not re-implemented here.
+
+const std = @import("std");
+const json = @import("../core/json.zig");
+const scenario_mod = @import("scenario.zig");
+
+const Writer = std.Io.Writer;
+
+pub const GuestFacts = struct {
+    image: []const u8,
+    kernel: []const u8,
+    mutation_result: []const u8,
+    perf_event_paranoid: i64,
+    tracefs: []const u8,
+    vm: []const u8,
+};
+
+pub const MutationRow = struct {
+    id: []const u8,
+    key: []const u8,
+    before: []const u8,
+    after: []const u8,
+    result: []const u8,
+    restored: bool,
+};
+
+fn createFile(io: std.Io, path: []const u8) !std.Io.File {
+    return std.Io.Dir.createFileAbsolute(io, path, .{ .truncate = true });
+}
+
+fn writeAll(io: std.Io, path: []const u8, bytes: []const u8) !void {
+    const file = try createFile(io, path);
+    defer file.close(io);
+    try file.writeStreamingAll(io, bytes);
+}
+
+/// `lab/scenario.json`: the canonical form of the scenario that ran.
+pub fn writeScenario(io: std.Io, allocator: std.mem.Allocator, lab_dir: []const u8, scenario: scenario_mod.Scenario) !void {
+    const path = try std.fmt.allocPrint(allocator, "{s}/scenario.json", .{lab_dir});
+    var text = std.Io.Writer.Allocating.init(allocator);
+    defer text.deinit();
+    try scenario_mod.writeCanonical(&text.writer, scenario);
+    try writeAll(io, path, text.written());
+}
+
+/// `lab/guest.json`: the guest facts proven by the run.
+pub fn writeGuest(io: std.Io, allocator: std.mem.Allocator, lab_dir: []const u8, facts: GuestFacts) !void {
+    const path = try std.fmt.allocPrint(allocator, "{s}/guest.json", .{lab_dir});
+    var text = std.Io.Writer.Allocating.init(allocator);
+    defer text.deinit();
+    try json.write(&text.writer, .{ .object = &.{
+        .{ .key = "image", .value = .{ .string = facts.image } },
+        .{ .key = "kernel", .value = .{ .string = facts.kernel } },
+        .{ .key = "mutation_result", .value = .{ .string = facts.mutation_result } },
+        .{ .key = "perf_event_paranoid", .value = .{ .integer = facts.perf_event_paranoid } },
+        .{ .key = "tracefs", .value = .{ .string = facts.tracefs } },
+        .{ .key = "vm", .value = .{ .string = facts.vm } },
+    } });
+    try text.writer.writeByte('\n');
+    try writeAll(io, path, text.written());
+}
+
+/// `lab/mutations.jsonl`: one canonical ledger row per applied mutation.
+pub fn writeMutations(io: std.Io, allocator: std.mem.Allocator, lab_dir: []const u8, rows: []const MutationRow) !void {
+    const path = try std.fmt.allocPrint(allocator, "{s}/mutations.jsonl", .{lab_dir});
+    var text = std.Io.Writer.Allocating.init(allocator);
+    defer text.deinit();
+    for (rows) |row| {
+        try json.write(&text.writer, .{ .object = &.{
+            .{ .key = "after", .value = .{ .string = row.after } },
+            .{ .key = "before", .value = .{ .string = row.before } },
+            .{ .key = "id", .value = .{ .string = row.id } },
+            .{ .key = "key", .value = .{ .string = row.key } },
+            .{ .key = "kind", .value = .{ .string = "sysctl" } },
+            .{ .key = "restored", .value = .{ .boolean = row.restored } },
+            .{ .key = "result", .value = .{ .string = row.result } },
+        } });
+        try text.writer.writeByte('\n');
+    }
+    try writeAll(io, path, text.written());
+}
+
+/// Copy the guest recorder's window out of the shared mount into DIR.
+pub fn collectWindow(io: std.Io, share_window: []const u8, out_window: []const u8) !u64 {
+    try std.Io.Dir.copyFileAbsolute(share_window, out_window, io, .{});
+    const file = try std.Io.Dir.openFileAbsolute(io, out_window, .{});
+    defer file.close(io);
+    return (try file.stat(io)).size;
+}
+
+test "guest and mutation documents are canonical" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const len = try tmp.dir.realPath(std.testing.io, &buffer);
+    const root = try allocator.dupe(u8, buffer[0..len]);
+    const io = std.testing.io;
+
+    try writeGuest(io, allocator, root, .{
+        .image = "alpine",
+        .kernel = "6.18.60",
+        .mutation_result = "applied",
+        .perf_event_paranoid = 2,
+        .tracefs = "/sys/kernel/tracing/events/sched/sched_switch",
+        .vm = "xsprof-lab-1",
+    });
+    const guest_path = try std.fmt.allocPrint(allocator, "{s}/guest.json", .{root});
+    const guest_text = try std.Io.Dir.cwd().readFileAlloc(io, guest_path, allocator, .limited(4096));
+    try std.testing.expectEqualStrings(
+        "{\"image\":\"alpine\",\"kernel\":\"6.18.60\",\"mutation_result\":\"applied\"," ++
+            "\"perf_event_paranoid\":2,\"tracefs\":\"/sys/kernel/tracing/events/sched/sched_switch\"," ++
+            "\"vm\":\"xsprof-lab-1\"}\n",
+        guest_text,
+    );
+
+    try writeMutations(io, allocator, root, &.{.{
+        .id = "m1",
+        .key = "kernel.sched_migration_cost_ns",
+        .before = "1000000",
+        .after = "500000",
+        .result = "applied",
+        .restored = true,
+    }});
+    const mutations_path = try std.fmt.allocPrint(allocator, "{s}/mutations.jsonl", .{root});
+    const mutations_text = try std.Io.Dir.cwd().readFileAlloc(io, mutations_path, allocator, .limited(4096));
+    try std.testing.expectEqualStrings(
+        "{\"after\":\"500000\",\"before\":\"1000000\",\"id\":\"m1\"," ++
+            "\"key\":\"kernel.sched_migration_cost_ns\",\"kind\":\"sysctl\"," ++
+            "\"restored\":true,\"result\":\"applied\"}\n",
+        mutations_text,
+    );
+}

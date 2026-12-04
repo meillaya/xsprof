@@ -89,9 +89,6 @@ pub fn write(io: std.Io, allocator: std.mem.Allocator, opts: Options) !Result {
 
     try std.Io.Dir.cwd().createDirPath(io, opts.out);
     const window_path = try join(allocator, opts.out, "window.ndjson");
-    const summary_path = try join(allocator, opts.out, "summary.json");
-    const report_path = try join(allocator, opts.out, "report.html");
-    const trace_path = try join(allocator, opts.out, "trace.json");
 
     {
         const file = try createFile(io, window_path);
@@ -107,6 +104,45 @@ pub fn write(io: std.Io, allocator: std.mem.Allocator, opts: Options) !Result {
         if ((try file.stat(io)).size == 0) return error.NoWindow;
     }
 
+    return writeAnalyzed(io, allocator, .{
+        .out = opts.out,
+        .window = window_path,
+        .source_dir = opts.dir,
+        .requested_ms = opts.last_ms,
+        .retained_ms = retained_ms,
+    });
+}
+
+/// Options for analyzing an existing window file (lab mode collects the
+/// guest's window into DIR/window.ndjson, then reuses the incident path).
+pub const WindowOptions = struct {
+    out: []const u8,
+    window: []const u8,
+    source_dir: []const u8,
+    requested_ms: u64 = 0,
+    retained_ms: u64 = 0,
+};
+
+/// Write the normal incident bundle files (summary.json, report.html,
+/// trace.json) beside an existing canonical window. Used by lab mode after
+/// the guest recorder produced the window.
+pub fn writeWindow(io: std.Io, allocator: std.mem.Allocator, opts: WindowOptions) !Result {
+    try std.Io.Dir.cwd().createDirPath(io, opts.out);
+    const file = std.Io.Dir.openFileAbsolute(io, opts.window, .{}) catch |err| switch (err) {
+        error.FileNotFound => return error.NoWindow,
+        else => return err,
+    };
+    const size = (try file.stat(io)).size;
+    file.close(io);
+    if (size == 0) return error.NoWindow;
+    return writeAnalyzed(io, allocator, opts);
+}
+
+fn writeAnalyzed(io: std.Io, allocator: std.mem.Allocator, opts: WindowOptions) !Result {
+    const window_path = opts.window;
+    const summary_path = try join(allocator, opts.out, "summary.json");
+    const report_path = try join(allocator, opts.out, "report.html");
+    const trace_path = try join(allocator, opts.out, "trace.json");
     const analyzed = try analyze.analyzeFile(io, allocator, window_path, .{
         .max_trace_events = max_trace_events,
     });
@@ -116,9 +152,9 @@ pub fn write(io: std.Io, allocator: std.mem.Allocator, opts: Options) !Result {
     const report_list = try rules.reports(allocator, agg, findings);
 
     const ctx: summary.Context = .{
-        .source_dir = opts.dir,
-        .requested_ms = opts.last_ms,
-        .retained_ms = retained_ms,
+        .source_dir = opts.source_dir,
+        .requested_ms = opts.requested_ms,
+        .retained_ms = opts.retained_ms,
         .events = analyzed.event_count,
         .trace_events = analyzed.trace_events.len,
         .trace_truncated = analyzed.trace_truncated,
