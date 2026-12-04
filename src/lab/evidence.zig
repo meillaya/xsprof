@@ -1,296 +1,314 @@
-//! Canonical lab evidence files: scenario.json, guest.json, mutations.jsonl,
-//! and the copied window. Every document uses the core canonical writer
-//! (keys strictly ascending, compact separators); integers stay integers and
-//! sysctl values stay strings. The incident bundle files are written by
-//! `src/incident/bundle.zig`'s window path, not re-implemented here.
+//! Canonical A/B evidence files.
+//!
+//! JSON is written with the core canonical writer (keys strictly ascending,
+//! compact separators, trailing newline). `report.md` is the one human file.
+//! The guest's own `workload.json` is copied byte-for-byte after validation;
+//! this module never invents a metric.
 
 const std = @import("std");
+const decision = @import("decision.zig");
 const json = @import("../core/json.zig");
-const bpf_mod = @import("bpf.zig");
-const common = @import("common.zig");
 const scenario_mod = @import("scenario.zig");
 
 const Writer = std.Io.Writer;
 
-/// The guest recorder's window is the largest thing read back from the
-/// guest-writable share; 80 MB sessions must pass, a hostile file must not.
-pub const max_guest_window_bytes: u64 = 1024 * 1024 * 1024;
-
-pub const GuestFacts = struct {
-    image: []const u8,
-    kernel: []const u8,
-    mutation_result: []const u8,
-    perf_event_paranoid: i64,
-    tracefs: []const u8,
-    vm: []const u8,
-};
-
-pub const MutationRow = struct {
+pub const MutationFact = struct {
     id: []const u8,
     key: []const u8,
     before: []const u8,
     after: []const u8,
-    result: []const u8,
     restored: bool,
 };
 
-pub const BranchRow = struct {
-    role: []const u8,
+pub const GuestFacts = struct {
+    arm: scenario_mod.ArmKind,
+    run: u32,
     vm: []const u8,
+    image: []const u8,
     kernel: []const u8,
-    events: usize,
-    window_bytes: u64,
-    window_sha256: []const u8,
-    mutations: []const []const u8,
+    kernel_lib: []const u8,
+    kernel_sha256: []const u8,
+    workload_sha256: []const u8,
+    agent_sha256: []const u8,
+    cmdline: []const u8,
+    mutations: []const MutationFact,
 };
 
-fn createFile(io: std.Io, path: []const u8) !std.Io.File {
-    return std.Io.Dir.createFileAbsolute(io, path, .{ .truncate = true });
-}
-
-fn writeAll(io: std.Io, path: []const u8, bytes: []const u8) !void {
-    const file = try createFile(io, path);
+fn writeBytes(io: std.Io, path: []const u8, bytes: []const u8) !void {
+    const file = try std.Io.Dir.createFileAbsolute(io, path, .{ .truncate = true });
     defer file.close(io);
     try file.writeStreamingAll(io, bytes);
 }
 
-/// `lab/scenario.json`: the canonical form of the scenario that ran.
+/// `lab/scenario.json`: the canonical scenario that ran.
 pub fn writeScenario(io: std.Io, allocator: std.mem.Allocator, lab_dir: []const u8, scenario: scenario_mod.Scenario) !void {
     const path = try std.fmt.allocPrint(allocator, "{s}/scenario.json", .{lab_dir});
     var text = std.Io.Writer.Allocating.init(allocator);
     defer text.deinit();
     try scenario_mod.writeCanonical(&text.writer, scenario);
-    try writeAll(io, path, text.written());
+    try writeBytes(io, path, text.written());
 }
 
-/// `lab/guest.json`: the guest facts proven by the run.
-pub fn writeGuest(io: std.Io, allocator: std.mem.Allocator, lab_dir: []const u8, facts: GuestFacts) !void {
-    const path = try std.fmt.allocPrint(allocator, "{s}/guest.json", .{lab_dir});
+/// `DIR/<arm>/run-N/guest.json`: kernel identity, input hashes, and the arm's
+/// mutation ledger as proven by the guest's own markers.
+pub fn writeGuest(io: std.Io, allocator: std.mem.Allocator, run_dir: []const u8, facts: GuestFacts) !void {
+    const path = try std.fmt.allocPrint(allocator, "{s}/guest.json", .{run_dir});
     var text = std.Io.Writer.Allocating.init(allocator);
     defer text.deinit();
+    var mutation_values = try allocator.alloc(json.Value, facts.mutations.len);
+    defer allocator.free(mutation_values);
+    var mutation_entries = try allocator.alloc([5]json.Entry, facts.mutations.len);
+    defer allocator.free(mutation_entries);
+    for (facts.mutations, 0..) |mutation, index| {
+        mutation_entries[index] = .{
+            .{ .key = "after", .value = .{ .string = mutation.after } },
+            .{ .key = "before", .value = .{ .string = mutation.before } },
+            .{ .key = "id", .value = .{ .string = mutation.id } },
+            .{ .key = "key", .value = .{ .string = mutation.key } },
+            .{ .key = "restored", .value = .{ .boolean = mutation.restored } },
+        };
+        mutation_values[index] = .{ .object = &mutation_entries[index] };
+    }
     try json.write(&text.writer, .{ .object = &.{
+        .{ .key = "agent_sha256", .value = .{ .string = facts.agent_sha256 } },
+        .{ .key = "arm", .value = .{ .string = facts.arm.name() } },
+        .{ .key = "cmdline", .value = .{ .string = facts.cmdline } },
         .{ .key = "image", .value = .{ .string = facts.image } },
         .{ .key = "kernel", .value = .{ .string = facts.kernel } },
-        .{ .key = "mutation_result", .value = .{ .string = facts.mutation_result } },
-        .{ .key = "perf_event_paranoid", .value = .{ .integer = facts.perf_event_paranoid } },
-        .{ .key = "tracefs", .value = .{ .string = facts.tracefs } },
+        .{ .key = "kernel_lib", .value = .{ .string = facts.kernel_lib } },
+        .{ .key = "kernel_sha256", .value = .{ .string = facts.kernel_sha256 } },
+        .{ .key = "mutations", .value = .{ .array = mutation_values } },
+        .{ .key = "run", .value = .{ .unsigned = facts.run } },
         .{ .key = "vm", .value = .{ .string = facts.vm } },
+        .{ .key = "workload_sha256", .value = .{ .string = facts.workload_sha256 } },
     } });
     try text.writer.writeByte('\n');
-    try writeAll(io, path, text.written());
+    try writeBytes(io, path, text.written());
 }
 
-/// `lab/mutations.jsonl`: one canonical ledger row per applied mutation.
-pub fn writeMutations(io: std.Io, allocator: std.mem.Allocator, lab_dir: []const u8, rows: []const MutationRow) !void {
-    const path = try std.fmt.allocPrint(allocator, "{s}/mutations.jsonl", .{lab_dir});
+/// `lab/evidence.jsonl`: one row per arm/run, in run order.
+pub fn writeEvidence(io: std.Io, allocator: std.mem.Allocator, lab_dir: []const u8, rows: []const decision.RunRow) !void {
+    const path = try std.fmt.allocPrint(allocator, "{s}/evidence.jsonl", .{lab_dir});
     var text = std.Io.Writer.Allocating.init(allocator);
     defer text.deinit();
     for (rows) |row| {
         try json.write(&text.writer, .{ .object = &.{
-            .{ .key = "after", .value = .{ .string = row.after } },
-            .{ .key = "before", .value = .{ .string = row.before } },
-            .{ .key = "id", .value = .{ .string = row.id } },
-            .{ .key = "key", .value = .{ .string = row.key } },
-            .{ .key = "kind", .value = .{ .string = "sysctl" } },
-            .{ .key = "restored", .value = .{ .boolean = row.restored } },
-            .{ .key = "result", .value = .{ .string = row.result } },
-        } });
-        try text.writer.writeByte('\n');
-    }
-    try writeAll(io, path, text.written());
-}
-
-/// `lab/bpf.jsonl`: one canonical row per scenario bpftrace program, ordered
-/// by id by the collector. The sha256 is the host's hash of the exact bytes
-/// mounted into the guest, verified against the guest's hash.
-pub fn writeBpf(io: std.Io, allocator: std.mem.Allocator, lab_dir: []const u8, rows: []const bpf_mod.Row) !void {
-    const path = try std.fmt.allocPrint(allocator, "{s}/bpf.jsonl", .{lab_dir});
-    var text = std.Io.Writer.Allocating.init(allocator);
-    defer text.deinit();
-    for (rows) |row| {
-        try json.write(&text.writer, .{ .object = &.{
-            .{ .key = "attached", .value = .{ .boolean = row.attached } },
-            .{ .key = "error", .value = .{ .string = row.err } },
-            .{ .key = "error_bytes", .value = .{ .unsigned = row.error_bytes } },
-            .{ .key = "exit", .value = .{ .integer = row.exit } },
-            .{ .key = "id", .value = .{ .string = row.id } },
-            .{ .key = "output", .value = .{ .string = row.output } },
-            .{ .key = "output_bytes", .value = .{ .unsigned = row.output_bytes } },
-            .{ .key = "sha256", .value = .{ .string = row.sha256 } },
-        } });
-        try text.writer.writeByte('\n');
-    }
-    try writeAll(io, path, text.written());
-}
-
-/// `lab/branches.jsonl`: one canonical row per A/B role, baseline first. The
-/// window hash covers the collected window file, and baseline mutations are an
-/// empty array (the source never mutates).
-pub fn writeBranches(io: std.Io, allocator: std.mem.Allocator, lab_dir: []const u8, rows: []const BranchRow) !void {
-    const path = try std.fmt.allocPrint(allocator, "{s}/branches.jsonl", .{lab_dir});
-    var text = std.Io.Writer.Allocating.init(allocator);
-    defer text.deinit();
-    var mutation_values: [scenario_mod.max_mutations]json.Value = undefined;
-    for (rows) |row| {
-        if (row.mutations.len > mutation_values.len) return error.TooManyMutations;
-        for (row.mutations, 0..) |id, index| {
-            mutation_values[index] = .{ .string = id };
-        }
-        try json.write(&text.writer, .{ .object = &.{
-            .{ .key = "events", .value = .{ .unsigned = @intCast(row.events) } },
+            .{ .key = "arm", .value = .{ .string = row.arm.name() } },
+            .{ .key = "elapsed_us", .value = .{ .unsigned = row.elapsed_us } },
             .{ .key = "kernel", .value = .{ .string = row.kernel } },
-            .{ .key = "mutations", .value = .{ .array = mutation_values[0..row.mutations.len] } },
-            .{ .key = "role", .value = .{ .string = row.role } },
-            .{ .key = "vm", .value = .{ .string = row.vm } },
-            .{ .key = "window_bytes", .value = .{ .unsigned = row.window_bytes } },
-            .{ .key = "window_sha256", .value = .{ .string = row.window_sha256 } },
+            .{ .key = "kernel_sha256", .value = .{ .string = row.kernel_sha256 } },
+            .{ .key = "max_us", .value = .{ .unsigned = row.max_us } },
+            .{ .key = "missed", .value = .{ .unsigned = row.missed } },
+            .{ .key = "p50_us", .value = .{ .unsigned = row.p50_us } },
+            .{ .key = "p999_us", .value = .{ .unsigned = row.p999_us } },
+            .{ .key = "p99_us", .value = .{ .unsigned = row.p99_us } },
+            .{ .key = "run", .value = .{ .unsigned = row.run } },
+            .{ .key = "samples", .value = .{ .unsigned = row.samples } },
+            .{ .key = "workload_sha256", .value = .{ .string = row.workload_sha256 } },
         } });
         try text.writer.writeByte('\n');
     }
-    try writeAll(io, path, text.written());
+    try writeBytes(io, path, text.written());
 }
 
-/// Copy the guest recorder's window out of the shared mount into DIR through
-/// the verified guest-file boundary (regular file only, size and inode
-/// re-checked after open, streamed under the 1 GiB cap).
-pub fn collectWindow(io: std.Io, share_window: []const u8, out_window: []const u8) !u64 {
-    return collectWindowBounded(io, share_window, out_window, max_guest_window_bytes);
+fn statsValue(stats: decision.ArmStats, entries: *[7]json.Entry) json.Value {
+    entries.* = .{
+        .{ .key = "max_us", .value = .{ .unsigned = stats.max_us } },
+        .{ .key = "missed", .value = .{ .unsigned = stats.missed } },
+        .{ .key = "p50_us", .value = .{ .unsigned = stats.p50_us } },
+        .{ .key = "p999_us", .value = .{ .unsigned = stats.p999_us } },
+        .{ .key = "p99_us", .value = .{ .unsigned = stats.p99_us } },
+        .{ .key = "runs", .value = .{ .unsigned = stats.runs } },
+        .{ .key = "samples", .value = .{ .unsigned = stats.samples } },
+    };
+    return .{ .object = entries };
 }
 
-fn collectWindowBounded(io: std.Io, share_window: []const u8, out_window: []const u8, max_bytes: u64) !u64 {
-    return common.copyGuestFile(io, share_window, out_window, max_bytes);
+fn optFloat(value: ?f64) json.Value {
+    return if (value) |number| .{ .float = number } else .nul;
 }
 
-test "guest and mutation documents are canonical" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+/// `lab/compare.json`: the per-metric deltas, the baseline noise floor, the
+/// scenario thresholds, and the decision.
+pub fn writeCompare(io: std.Io, allocator: std.mem.Allocator, lab_dir: []const u8, scenario: scenario_mod.Scenario, report: decision.Report) !void {
+    const path = try std.fmt.allocPrint(allocator, "{s}/compare.json", .{lab_dir});
+    var text = std.Io.Writer.Allocating.init(allocator);
+    defer text.deinit();
+    var reason_values = try allocator.alloc(json.Value, report.reasons.len);
+    defer allocator.free(reason_values);
+    for (report.reasons, 0..) |reason, index| reason_values[index] = .{ .string = reason };
+    var baseline_entries: [7]json.Entry = undefined;
+    var candidate_entries: [7]json.Entry = undefined;
+    const deltas = [_]json.Entry{
+        .{ .key = "missed_deadlines", .value = .{ .integer = report.deltas.missed_deadlines } },
+        .{ .key = "throughput_ratio", .value = optFloat(report.deltas.throughput_ratio) },
+        .{ .key = "wakeup_p99_pct", .value = .{ .float = report.deltas.wakeup_p99_pct } },
+    };
+    const thresholds = [_]json.Entry{
+        .{ .key = "missed_deadline_max", .value = .{ .unsigned = scenario.decide.missed_deadline_max } },
+        .{ .key = "throughput_min_ratio", .value = optFloat(scenario.decide.throughput_min_ratio) },
+        .{ .key = "wakeup_p99_max_regression_pct", .value = .{ .unsigned = scenario.decide.wakeup_p99_max_regression_pct } },
+    };
+    try json.write(&text.writer, .{ .object = &.{
+        .{ .key = "baseline", .value = statsValue(report.baseline, &baseline_entries) },
+        .{ .key = "candidate", .value = statsValue(report.candidate, &candidate_entries) },
+        .{ .key = "decision", .value = .{ .string = report.decision.upper() } },
+        .{ .key = "deltas", .value = .{ .object = &deltas } },
+        .{ .key = "host_mutation", .value = .{ .boolean = false } },
+        .{ .key = "noise", .value = .{ .object = &.{
+            .{ .key = "wakeup_p99_pct", .value = .{ .float = report.noise_p99_pct } },
+        } } },
+        .{ .key = "reasons", .value = .{ .array = reason_values } },
+        .{ .key = "schema", .value = .{ .string = "xsprof/ab-compare/v1" } },
+        .{ .key = "thresholds", .value = .{ .object = &thresholds } },
+    } });
+    try text.writer.writeByte('\n');
+    try writeBytes(io, path, text.written());
+}
+
+fn fmtOptional(w: *Writer, comptime fmt: []const u8, value: ?f64) Writer.Error!void {
+    if (value) |number| try w.print(fmt, .{number}) else try w.writeAll("n/a");
+}
+
+/// `report.md`: the short human report beside the canonical files.
+pub fn writeReport(io: std.Io, allocator: std.mem.Allocator, out_dir: []const u8, scenario: scenario_mod.Scenario, report: decision.Report) !void {
+    const path = try std.fmt.allocPrint(allocator, "{s}/report.md", .{out_dir});
+    var text = std.Io.Writer.Allocating.init(allocator);
+    defer text.deinit();
+    const w = &text.writer;
+    try w.print("# xsprof A/B report\n\nDecision: **{s}**\n\n", .{report.decision.upper()});
+    try w.writeAll("| arm | runs | samples | missed | p50 µs | p99 µs | p999 µs | max µs |\n");
+    try w.writeAll("|:---|---:|---:|---:|---:|---:|---:|---:|\n");
+    for ([_]struct { name: []const u8, stats: decision.ArmStats }{
+        .{ .name = "baseline", .stats = report.baseline },
+        .{ .name = "candidate", .stats = report.candidate },
+    }) |arm| {
+        try w.print(
+            "| {s} | {d} | {d} | {d} | {d} | {d} | {d} | {d} |\n",
+            .{ arm.name, arm.stats.runs, arm.stats.samples, arm.stats.missed, arm.stats.p50_us, arm.stats.p99_us, arm.stats.p999_us, arm.stats.max_us },
+        );
+    }
+    try w.print("\nBaseline p99 noise floor: {d:.1}%\n", .{report.noise_p99_pct});
+    try w.print("p99 delta: {d:.1}%\n", .{report.deltas.wakeup_p99_pct});
+    try w.print("Missed-deadline delta: {d}\n", .{report.deltas.missed_deadlines});
+    try w.writeAll("Throughput ratio: ");
+    try fmtOptional(w, "{d:.3}", report.deltas.throughput_ratio);
+    try w.writeAll("\n\n");
+    try w.writeAll("## Reasons\n\n");
+    for (report.reasons) |reason| try w.print("- {s}\n", .{reason});
+    try w.print(
+        "\n## Inputs\n\n- baseline kernel: `{s}`\n- candidate kernel: `{s}`\n- runs per arm: {d}\n- workload: {d} threads, {d} µs period, {d} s measured, {d} s warmup, {d} load threads\n",
+        .{ scenario.baseline.kernel_lib, scenario.candidate.kernel_lib, scenario.runs, scenario.workload.threads, scenario.workload.period_us, scenario.workload.seconds, scenario.workload.warmup_seconds, scenario.workload.load_threads },
+    );
+    try writeBytes(io, path, text.written());
+}
+
+const testing = std.testing;
+
+test "evidence row is canonical" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const allocator = arena.allocator();
-    var tmp = std.testing.tmpDir(.{});
+    var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
     var buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
-    const len = try tmp.dir.realPath(std.testing.io, &buffer);
+    const len = try tmp.dir.realPath(testing.io, &buffer);
     const root = try allocator.dupe(u8, buffer[0..len]);
-    const io = std.testing.io;
-
-    try writeGuest(io, allocator, root, .{
-        .image = "alpine",
+    try writeEvidence(testing.io, allocator, root, &.{.{
+        .arm = .baseline,
+        .run = 1,
         .kernel = "6.18.60",
-        .mutation_result = "applied",
-        .perf_event_paranoid = 2,
-        .tracefs = "/sys/kernel/tracing/events/sched/sched_switch",
-        .vm = "xsprof-lab-1",
-    });
-    const guest_path = try std.fmt.allocPrint(allocator, "{s}/guest.json", .{root});
-    const guest_text = try std.Io.Dir.cwd().readFileAlloc(io, guest_path, allocator, .limited(4096));
-    try std.testing.expectEqualStrings(
-        "{\"image\":\"alpine\",\"kernel\":\"6.18.60\",\"mutation_result\":\"applied\"," ++
-            "\"perf_event_paranoid\":2,\"tracefs\":\"/sys/kernel/tracing/events/sched/sched_switch\"," ++
-            "\"vm\":\"xsprof-lab-1\"}\n",
-        guest_text,
-    );
-
-    try writeMutations(io, allocator, root, &.{.{
-        .id = "m1",
-        .key = "kernel.sched_migration_cost_ns",
-        .before = "1000000",
-        .after = "500000",
-        .result = "applied",
-        .restored = true,
+        .kernel_sha256 = "aa",
+        .workload_sha256 = "bb",
+        .samples = 2000,
+        .missed = 0,
+        .p50_us = 10,
+        .p99_us = 40,
+        .p999_us = 80,
+        .max_us = 120,
+        .elapsed_us = 2_000_000,
     }});
-    const mutations_path = try std.fmt.allocPrint(allocator, "{s}/mutations.jsonl", .{root});
-    const mutations_text = try std.Io.Dir.cwd().readFileAlloc(io, mutations_path, allocator, .limited(4096));
-    try std.testing.expectEqualStrings(
-        "{\"after\":\"500000\",\"before\":\"1000000\",\"id\":\"m1\"," ++
-            "\"key\":\"kernel.sched_migration_cost_ns\",\"kind\":\"sysctl\"," ++
-            "\"restored\":true,\"result\":\"applied\"}\n",
-        mutations_text,
-    );
-
-    try writeBpf(io, allocator, root, &.{.{
-        .id = "p1",
-        .sha256 = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
-        .attached = true,
-        .early = false,
-        .exit = 0,
-        .output = "bpf/p1.txt",
-        .output_bytes = 16,
-        .err = "bpf/p1.err",
-        .error_bytes = 0,
-    }});
-    const bpf_path = try std.fmt.allocPrint(allocator, "{s}/bpf.jsonl", .{root});
-    const bpf_text = try std.Io.Dir.cwd().readFileAlloc(io, bpf_path, allocator, .limited(4096));
-    try std.testing.expectEqualStrings(
-        "{\"attached\":true,\"error\":\"bpf/p1.err\",\"error_bytes\":0,\"exit\":0," ++
-            "\"id\":\"p1\",\"output\":\"bpf/p1.txt\",\"output_bytes\":16," ++
-            "\"sha256\":\"ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad\"}\n",
-        bpf_text,
-    );
-}
-
-test "branch rows are canonical and the baseline mutation list stays empty" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena.deinit();
-    const allocator = arena.allocator();
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
-    const len = try tmp.dir.realPath(std.testing.io, &buffer);
-    const root = try allocator.dupe(u8, buffer[0..len]);
-    const io = std.testing.io;
-
-    try writeBranches(io, allocator, root, &.{
-        .{
-            .role = "baseline",
-            .vm = "xsprof-ab-src-1",
-            .kernel = "6.18.60",
-            .events = 4000,
-            .window_bytes = 101,
-            .window_sha256 = "aa",
-            .mutations = &.{},
-        },
-        .{
-            .role = "branch",
-            .vm = "xsprof-ab-child-1",
-            .kernel = "6.18.60",
-            .events = 4100,
-            .window_bytes = 202,
-            .window_sha256 = "bb",
-            .mutations = &.{"m1"},
-        },
-    });
-    const path = try std.fmt.allocPrint(allocator, "{s}/branches.jsonl", .{root});
-    const text = try std.Io.Dir.cwd().readFileAlloc(io, path, allocator, .limited(4096));
-    try std.testing.expectEqualStrings(
-        "{\"events\":4000,\"kernel\":\"6.18.60\",\"mutations\":[],\"role\":\"baseline\"," ++
-            "\"vm\":\"xsprof-ab-src-1\",\"window_bytes\":101,\"window_sha256\":\"aa\"}\n" ++
-            "{\"events\":4100,\"kernel\":\"6.18.60\",\"mutations\":[\"m1\"],\"role\":\"branch\"," ++
-            "\"vm\":\"xsprof-ab-child-1\",\"window_bytes\":202,\"window_sha256\":\"bb\"}\n",
+    const path = try std.fmt.allocPrint(allocator, "{s}/evidence.jsonl", .{root});
+    const text = try std.Io.Dir.cwd().readFileAlloc(testing.io, path, allocator, .limited(4096));
+    try testing.expectEqualStrings(
+        "{\"arm\":\"baseline\",\"elapsed_us\":2000000,\"kernel\":\"6.18.60\",\"kernel_sha256\":\"aa\"," ++
+            "\"max_us\":120,\"missed\":0,\"p50_us\":10,\"p999_us\":80,\"p99_us\":40,\"run\":1,\"samples\":2000," ++
+            "\"workload_sha256\":\"bb\"}\n",
         text,
     );
 }
 
-test "guest window collection enforces the 1 GiB bound before reading" {
-    try std.testing.expectEqual(@as(u64, 1024 * 1024 * 1024), max_guest_window_bytes);
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+test "guest facts are canonical" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const allocator = arena.allocator();
-    var tmp = std.testing.tmpDir(.{});
+    var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
     var buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
-    const len = try tmp.dir.realPath(std.testing.io, &buffer);
-    const source = try std.fmt.allocPrint(allocator, "{s}/baseline.ndjson", .{buffer[0..len]});
-    const dest = try std.fmt.allocPrint(allocator, "{s}/baseline-copy.ndjson", .{buffer[0..len]});
-    const limited_dest = try std.fmt.allocPrint(allocator, "{s}/limited.ndjson", .{buffer[0..len]});
-    {
-        const file = try std.Io.Dir.createFileAbsolute(std.testing.io, source, .{});
-        defer file.close(std.testing.io);
-        try file.writeStreamingAll(std.testing.io, "123456789");
-    }
+    const len = try tmp.dir.realPath(testing.io, &buffer);
+    const root = try allocator.dupe(u8, buffer[0..len]);
+    try writeGuest(testing.io, allocator, root, .{
+        .arm = .candidate,
+        .run = 2,
+        .vm = "xsprof-ab-candidate-r2",
+        .image = "alpine",
+        .kernel = "6.18.60",
+        .kernel_lib = "/k/candidate",
+        .kernel_sha256 = "cc",
+        .workload_sha256 = "dd",
+        .agent_sha256 = "ee",
+        .cmdline = "console=ttyS0 root=/dev/vda",
+        .mutations = &.{.{ .id = "m1", .key = "vm.swappiness", .before = "60", .after = "10", .restored = true }},
+    });
+    const path = try std.fmt.allocPrint(allocator, "{s}/guest.json", .{root});
+    const text = try std.Io.Dir.cwd().readFileAlloc(testing.io, path, allocator, .limited(4096));
+    try testing.expect(std.mem.startsWith(u8, text, "{\"agent_sha256\":\"ee\",\"arm\":\"candidate\""));
+    try testing.expect(std.mem.indexOf(u8, text, "\"mutations\":[{\"after\":\"10\",\"before\":\"60\",\"id\":\"m1\",\"key\":\"vm.swappiness\",\"restored\":true}]") != null);
+}
 
-    // The public path uses the 1 GiB cap and must accept a small window.
-    try std.testing.expectEqual(@as(u64, 9), try collectWindow(std.testing.io, source, dest));
-    // The same path with a small cap proves the bound refuses before a read
-    // (no gigabyte fixture is needed) and leaves no partial destination.
-    try std.testing.expectError(error.FileTooBig, collectWindowBounded(std.testing.io, source, limited_dest, 8));
-    try std.testing.expectError(error.FileNotFound, std.Io.Dir.accessAbsolute(std.testing.io, limited_dest, .{}));
+test "compare document carries decision, deltas, noise, and thresholds" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const len = try tmp.dir.realPath(testing.io, &buffer);
+    const root = try allocator.dupe(u8, buffer[0..len]);
+    var scenario = scenario_mod.Scenario{
+        .arena = std.heap.ArenaAllocator.init(testing.allocator),
+        .runs = 3,
+        .image = "alpine",
+        .cpus = 2,
+        .memory_mib = 1024,
+        .baseline = .{ .kernel_lib = "a", .mutations = &.{} },
+        .candidate = .{ .kernel_lib = "b", .mutations = &.{} },
+        .workload = .{ .threads = 2, .period_us = 1000, .seconds = 2, .warmup_seconds = 0, .load_threads = 0 },
+        .capture = null,
+        .decide = .{ .wakeup_p99_max_regression_pct = 10, .missed_deadline_max = 0, .throughput_min_ratio = 0.95 },
+    };
+    defer scenario.arena.deinit();
+    const report = decision.Report{
+        .decision = .pass,
+        .reasons = &.{"ok"},
+        .baseline = .{ .runs = 3, .samples = 2000, .missed = 0, .p50_us = 10, .p99_us = 100, .p999_us = 150, .max_us = 200 },
+        .candidate = .{ .runs = 3, .samples = 1999, .missed = 0, .p50_us = 11, .p99_us = 101, .p999_us = 151, .max_us = 201 },
+        .deltas = .{ .wakeup_p99_pct = 1.0, .missed_deadlines = 0, .throughput_ratio = 0.9995 },
+        .noise_p99_pct = 2.0,
+    };
+    try writeCompare(testing.io, allocator, root, scenario, report);
+    const path = try std.fmt.allocPrint(allocator, "{s}/compare.json", .{root});
+    const text = try std.Io.Dir.cwd().readFileAlloc(testing.io, path, allocator, .limited(64 * 1024));
+    const parsed = try std.json.parseFromSlice(std.json.Value, allocator, text, .{});
+    const root_object = parsed.value.object;
+    try testing.expectEqualStrings("xsprof/ab-compare/v1", root_object.get("schema").?.string);
+    try testing.expectEqualStrings("PASS", root_object.get("decision").?.string);
+    try testing.expectEqual(false, root_object.get("host_mutation").?.bool);
+    const noise_value = root_object.get("noise").?.object.get("wakeup_p99_pct").?;
+    const noise: f64 = switch (noise_value) {
+        .integer => |number| @floatFromInt(number),
+        .float => |number| number,
+        else => return error.TestUnexpectedResult,
+    };
+    try testing.expect(noise == 2.0);
 }

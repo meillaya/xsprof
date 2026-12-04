@@ -1,0 +1,229 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://xsprof.dev/schemas/ab-scenario.v1.schema.json",
+  "title": "xsprof A/B scenario",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "baseline",
+    "candidate",
+    "decide",
+    "runs",
+    "schema",
+    "vm",
+    "workload"
+  ],
+  "properties": {
+    "baseline": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "kernel_lib"
+      ],
+      "properties": {
+        "kernel_lib": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 1024
+        },
+        "mutations": {
+          "type": "array",
+          "maxItems": 8,
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "id",
+              "key",
+              "kind",
+              "value"
+            ],
+            "properties": {
+              "id": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 64
+              },
+              "key": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 128
+              },
+              "kind": {
+                "const": "sysctl"
+              },
+              "value": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 32
+              }
+            }
+          }
+        }
+      }
+    },
+    "candidate": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "kernel_lib"
+      ],
+      "properties": {
+        "kernel_lib": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 1024
+        },
+        "mutations": {
+          "type": "array",
+          "maxItems": 8,
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "id",
+              "key",
+              "kind",
+              "value"
+            ],
+            "properties": {
+              "id": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 64
+              },
+              "key": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 128
+              },
+              "kind": {
+                "const": "sysctl"
+              },
+              "value": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 32
+              }
+            }
+          }
+        }
+      }
+    },
+    "capture": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "tracepoints"
+      ],
+      "properties": {
+        "tracepoints": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 3,
+          "items": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 64
+          }
+        }
+      }
+    },
+    "decide": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "missed_deadline_max",
+        "wakeup_p99_max_regression_pct"
+      ],
+      "properties": {
+        "missed_deadline_max": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 1000000000
+        },
+        "throughput_min_ratio": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 1
+        },
+        "wakeup_p99_max_regression_pct": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 1000
+        }
+      }
+    },
+    "runs": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 20
+    },
+    "schema": {
+      "const": "xsprof/ab-scenario/v1"
+    },
+    "vm": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "cpus",
+        "image",
+        "memory_mib"
+      ],
+      "properties": {
+        "cpus": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 64
+        },
+        "image": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "memory_mib": {
+          "type": "integer",
+          "minimum": 128,
+          "maximum": 131072
+        }
+      }
+    },
+    "workload": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "period_us",
+        "seconds",
+        "threads",
+        "warmup_seconds"
+      ],
+      "properties": {
+        "load_threads": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 64
+        },
+        "period_us": {
+          "type": "integer",
+          "minimum": 100,
+          "maximum": 1000000
+        },
+        "seconds": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 600
+        },
+        "threads": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 64
+        },
+        "warmup_seconds": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 600
+        }
+      }
+    }
+  }
+}

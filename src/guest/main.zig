@@ -1,8 +1,8 @@
-//! xsprof-guest: the lab VM's capture agent.
+//! xsprof-guest: the optional A/B capture agent.
 //!
-//! Built for x86_64-linux-musl (static) and mounted into the lab VM by
-//! `xsprof lab run`. It reuses the host recorder's capture and event modules;
-//! its one M0 command streams a bounded sched window as canonical
+//! Built for x86_64-linux-musl (static) and mounted into each A/B arm's VM
+//! when the scenario declares `capture`. It reuses the recorder's capture and
+//! event modules; its one command streams a bounded sched window as canonical
 //! `xsprof/event/v1` NDJSON:
 //!
 //!   xsprof-guest record --duration N --output PATH

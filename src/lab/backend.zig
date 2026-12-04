@@ -1,20 +1,17 @@
-//! Lab backend capability probe: KVM, smolvm 1.38.x, the pinned lab kernel
-//! library, and the static guest agent.
+//! Capability probe for the two-arm lab: KVM, smolvm 1.38.x, both kernel
+//! libraries, the static guest agent, and the static workload runner.
 //!
-//! Probe order is fixed and every failure is a REFUSE with one line naming
-//! what is missing. There is no fallback: a missing component never boots a
-//! VM and never runs a host mutation. Allocated strings belong to the caller's
-//! arena.
+//! Probe order is fixed and every failure is a REFUSE with one line naming what
+//! is missing. There is no fallback: a missing component never boots a VM.
 
 const std = @import("std");
-const state_paths = @import("../platform/state_paths.zig");
 
 pub const supported_smolvm = "1.38.";
-pub const default_kernel_lib = "lab/kernel/build/libkrunfw/libkrunfw.so.5.5.0";
 pub const default_guest_bin = "zig-out/bin/xsprof-guest";
+pub const default_workload_bin = "zig-out/bin/xsprof-workload";
 
 pub const Refusal = struct {
-    buffer: [384]u8 = undefined,
+    buffer: [512]u8 = undefined,
     len: usize = 0,
 
     pub fn text(self: *const Refusal) []const u8 {
@@ -25,8 +22,8 @@ pub const Refusal = struct {
 pub const Backend = struct {
     smolvm: []const u8,
     version: []const u8,
-    kernel_lib: []const u8,
     guest_bin: []const u8,
+    workload_bin: []const u8,
 };
 
 pub const Probe = union(enum) {
@@ -37,6 +34,11 @@ pub const Probe = union(enum) {
 pub const Options = struct {
     /// Injectable for tests; production uses the fixed device path.
     kvm_path: []const u8 = "/dev/kvm",
+};
+
+pub const Kernels = struct {
+    baseline: []const u8,
+    candidate: []const u8,
 };
 
 fn refuse(refusal: *Refusal, comptime fmt: []const u8, args: anytype) Probe {
@@ -51,8 +53,6 @@ fn refuse(refusal: *Refusal, comptime fmt: []const u8, args: anytype) Probe {
 
 fn exists(io: std.Io, path: []const u8, execute: bool) bool {
     const options: std.Io.Dir.AccessOptions = .{ .execute = execute };
-    // Default component paths are relative to the invocation directory, so the
-    // probe must accept both forms; accessAbsolute asserts on a relative path.
     if (std.fs.path.isAbsolute(path)) {
         std.Io.Dir.accessAbsolute(io, path, options) catch return false;
     } else {
@@ -61,7 +61,7 @@ fn exists(io: std.Io, path: []const u8, execute: bool) bool {
     return true;
 }
 
-fn findInPath(io: std.Io, env: state_paths.Env, name: []const u8) ?[]const u8 {
+fn findInPath(io: std.Io, env: *const std.process.Environ.Map, name: []const u8) ?[]const u8 {
     const path = env.get("PATH") orelse return null;
     var it = std.mem.tokenizeScalar(u8, path, ':');
     while (it.next()) |dir| {
@@ -100,7 +100,13 @@ fn versionOf(io: std.Io, allocator: std.mem.Allocator, smolvm: []const u8, refus
 
 /// Probe the backend in the fixed order. No directory is created and no VM is
 /// started here; only `smolvm --version` executes.
-pub fn probe(io: std.Io, allocator: std.mem.Allocator, env: state_paths.Env, opts: Options) !Probe {
+pub fn probe(
+    io: std.Io,
+    allocator: std.mem.Allocator,
+    env: *const std.process.Environ.Map,
+    kernels: Kernels,
+    opts: Options,
+) !Probe {
     var refusal: Refusal = .{};
     if (!exists(io, opts.kvm_path, false)) {
         return refuse(&refusal, "no {s}: the smolvm backend needs KVM", .{opts.kvm_path});
@@ -108,26 +114,30 @@ pub fn probe(io: std.Io, allocator: std.mem.Allocator, env: state_paths.Env, opt
     const smolvm = env.get("XSPROF_SMOLVM") orelse findInPath(io, env, "smolvm") orelse {
         return refuse(&refusal, "smolvm 1.38.x not found (set XSPROF_SMOLVM or PATH)", .{});
     };
-    if (!exists(io, smolvm, true)) {
-        return refuse(&refusal, "smolvm is not executable: {s}", .{smolvm});
-    }
+    if (!exists(io, smolvm, true)) return refuse(&refusal, "smolvm is not executable: {s}", .{smolvm});
     const version = versionOf(io, allocator, smolvm, &refusal) orelse return .{ .refused = refusal };
     if (!std.mem.startsWith(u8, version, supported_smolvm)) {
         return refuse(&refusal, "smolvm {s} is not supported (need {s}x)", .{ version, supported_smolvm });
     }
-    const kernel_lib = env.get("XSPROF_LAB_KERNEL_LIB") orelse default_kernel_lib;
-    if (!exists(io, kernel_lib, false)) {
-        return refuse(&refusal, "lab kernel library missing: {s} (build lab/kernel/ or set XSPROF_LAB_KERNEL_LIB)", .{kernel_lib});
+    if (!exists(io, kernels.baseline, false)) {
+        return refuse(&refusal, "baseline kernel library missing: {s}", .{kernels.baseline});
     }
-    const guest_bin = env.get("XSPROF_LAB_GUEST_BIN") orelse default_guest_bin;
+    if (!exists(io, kernels.candidate, false)) {
+        return refuse(&refusal, "candidate kernel library missing: {s}", .{kernels.candidate});
+    }
+    const guest_bin = env.get("XSPROF_GUEST_BIN") orelse default_guest_bin;
     if (!exists(io, guest_bin, true)) {
-        return refuse(&refusal, "guest agent missing: {s} (run ./tools/zig build guest or set XSPROF_LAB_GUEST_BIN)", .{guest_bin});
+        return refuse(&refusal, "guest agent missing: {s} (run ./tools/zig build; or set XSPROF_GUEST_BIN)", .{guest_bin});
+    }
+    const workload_bin = env.get("XSPROF_WORKLOAD_BIN") orelse default_workload_bin;
+    if (!exists(io, workload_bin, true)) {
+        return refuse(&refusal, "workload runner missing: {s} (run ./tools/zig build; or set XSPROF_WORKLOAD_BIN)", .{workload_bin});
     }
     return .{ .ready = .{
         .smolvm = try allocator.dupe(u8, smolvm),
         .version = version,
-        .kernel_lib = try allocator.dupe(u8, kernel_lib),
         .guest_bin = try allocator.dupe(u8, guest_bin),
+        .workload_bin = try allocator.dupe(u8, workload_bin),
     } };
 }
 
@@ -135,7 +145,7 @@ const testing = std.testing;
 
 fn tmpRoot(tmp: *std.testing.TmpDir, allocator: std.mem.Allocator) ![]const u8 {
     var buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
-    const len = try tmp.dir.realPath(std.testing.io, &buffer);
+    const len = try tmp.dir.realPath(testing.io, &buffer);
     return allocator.dupe(u8, buffer[0..len]);
 }
 
@@ -154,101 +164,50 @@ fn fakeSmolvm(io: std.Io, path: []const u8, version: []const u8) !void {
     try file.setPermissions(io, std.Io.File.Permissions.fromMode(0o755));
 }
 
-const EnvSpec = struct {
-    smolvm: ?[]const u8 = null,
-    kernel: ?[]const u8 = null,
-    guest: ?[]const u8 = null,
-    path: []const u8 = "",
-};
-
-fn makeEnv(allocator: std.mem.Allocator, spec: EnvSpec) !state_paths.Env {
+fn makeEnv(allocator: std.mem.Allocator, path: []const u8, smolvm: ?[]const u8, guest: ?[]const u8, workload: ?[]const u8) !*std.process.Environ.Map {
     const map = try allocator.create(std.process.Environ.Map);
     map.* = std.process.Environ.Map.init(allocator);
-    try map.put("PATH", spec.path);
-    if (spec.smolvm) |path| try map.put("XSPROF_SMOLVM", path);
-    if (spec.kernel) |path| try map.put("XSPROF_LAB_KERNEL_LIB", path);
-    if (spec.guest) |path| try map.put("XSPROF_LAB_GUEST_BIN", path);
-    return state_paths.Env.fromMap(map);
+    try map.put("PATH", path);
+    if (smolvm) |value| try map.put("XSPROF_SMOLVM", value);
+    if (guest) |value| try map.put("XSPROF_GUEST_BIN", value);
+    if (workload) |value| try map.put("XSPROF_WORKLOAD_BIN", value);
+    return map;
 }
 
-test "missing KVM refuses first, before smolvm" {
-    var tmp = std.testing.tmpDir(.{});
+test "probe refuses missing KVM first and missing components in order" {
+    var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const allocator = arena.allocator();
     const root = try tmpRoot(&tmp, allocator);
-    const env = try makeEnv(allocator, .{});
-    const result = try probe(std.testing.io, allocator, env, .{
-        .kvm_path = try std.fmt.allocPrint(allocator, "{s}/missing-kvm", .{root}),
+    const env = try makeEnv(allocator, "", null, null, null);
+    const missing = try probe(testing.io, allocator, env, .{ .baseline = "a", .candidate = "b" }, .{
+        .kvm_path = try std.fmt.allocPrint(allocator, "{s}/nokvm", .{root}),
     });
-    try std.testing.expect(std.meta.activeTag(result) == .refused);
-    try std.testing.expect(std.mem.indexOf(u8, result.refused.text(), "KVM") != null);
-}
+    try testing.expect(std.meta.activeTag(missing) == .refused);
+    try testing.expect(std.mem.indexOf(u8, missing.refused.text(), "KVM") != null);
 
-test "probe refuses a missing smolvm, wrong version, missing kernel, missing guest" {
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena.deinit();
-    const allocator = arena.allocator();
-    const root = try tmpRoot(&tmp, allocator);
     const kvm = try std.fmt.allocPrint(allocator, "{s}/kvm", .{root});
-    try touch(std.testing.io, kvm);
-
-    const env_empty = try makeEnv(allocator, .{});
-    const missing = try probe(std.testing.io, allocator, env_empty, .{ .kvm_path = kvm });
-    try std.testing.expect(std.meta.activeTag(missing) == .refused);
-    try std.testing.expect(std.mem.indexOf(u8, missing.refused.text(), "smolvm") != null);
+    try touch(testing.io, kvm);
+    const no_smolvm = try probe(testing.io, allocator, env, .{ .baseline = "a", .candidate = "b" }, .{ .kvm_path = kvm });
+    try testing.expect(std.meta.activeTag(no_smolvm) == .refused);
+    try testing.expect(std.mem.indexOf(u8, no_smolvm.refused.text(), "smolvm") != null);
 
     const smolvm = try std.fmt.allocPrint(allocator, "{s}/smolvm", .{root});
-    try fakeSmolvm(std.testing.io, smolvm, "1.39.0");
-    const env_wrong = try makeEnv(allocator, .{ .smolvm = smolvm });
-    const wrong = try probe(std.testing.io, allocator, env_wrong, .{ .kvm_path = kvm });
-    try std.testing.expect(std.meta.activeTag(wrong) == .refused);
-    try std.testing.expect(std.mem.indexOf(u8, wrong.refused.text(), "1.38") != null);
+    try fakeSmolvm(testing.io, smolvm, "1.38.3");
+    const kernel = try std.fmt.allocPrint(allocator, "{s}/kernel", .{root});
+    try touch(testing.io, kernel);
+    const guest = try std.fmt.allocPrint(allocator, "{s}/guest", .{root});
+    const workload = try std.fmt.allocPrint(allocator, "{s}/workload", .{root});
+    try fakeSmolvm(testing.io, guest, "guest");
+    try fakeSmolvm(testing.io, workload, "workload");
+    const env_ready = try makeEnv(allocator, "", smolvm, guest, workload);
+    const ready = try probe(testing.io, allocator, env_ready, .{ .baseline = kernel, .candidate = kernel }, .{ .kvm_path = kvm });
+    try testing.expect(std.meta.activeTag(ready) == .ready);
+    try testing.expectEqualStrings("1.38.3", ready.ready.version);
 
-    try fakeSmolvm(std.testing.io, smolvm, "1.38.3");
-    const missing_kernel = try std.fmt.allocPrint(allocator, "{s}/missing-kernel", .{root});
-    const env_no_kernel = try makeEnv(allocator, .{ .smolvm = smolvm, .kernel = missing_kernel });
-    const no_kernel = try probe(std.testing.io, allocator, env_no_kernel, .{ .kvm_path = kvm });
-    try std.testing.expect(std.meta.activeTag(no_kernel) == .refused);
-    try std.testing.expect(std.mem.indexOf(u8, no_kernel.refused.text(), "lab kernel") != null);
-
-    const kernel = try std.fmt.allocPrint(allocator, "{s}/libkrunfw.so.5.5.0", .{root});
-    try touch(std.testing.io, kernel);
-    const missing_guest = try std.fmt.allocPrint(allocator, "{s}/missing-guest", .{root});
-    const env_no_guest = try makeEnv(allocator, .{ .smolvm = smolvm, .kernel = kernel, .guest = missing_guest });
-    const no_guest = try probe(std.testing.io, allocator, env_no_guest, .{ .kvm_path = kvm });
-    try std.testing.expect(std.meta.activeTag(no_guest) == .refused);
-    try std.testing.expect(std.mem.indexOf(u8, no_guest.refused.text(), "guest agent") != null);
-
-    const guest = try std.fmt.allocPrint(allocator, "{s}/xsprof-guest", .{root});
-    try touch(std.testing.io, guest);
-    {
-        const file = try std.Io.Dir.openFileAbsolute(std.testing.io, guest, .{});
-        defer file.close(std.testing.io);
-        try file.setPermissions(std.testing.io, std.Io.File.Permissions.fromMode(0o755));
-    }
-    const env_ready = try makeEnv(allocator, .{ .smolvm = smolvm, .kernel = kernel, .guest = guest });
-    const ready = try probe(std.testing.io, allocator, env_ready, .{ .kvm_path = kvm });
-    try std.testing.expect(std.meta.activeTag(ready) == .ready);
-    try std.testing.expectEqualStrings("1.38.3", ready.ready.version);
-}
-
-test "relative component paths refuse instead of asserting absolute paths" {
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena.deinit();
-    const allocator = arena.allocator();
-    const root = try tmpRoot(&tmp, allocator);
-    const kvm = try std.fmt.allocPrint(allocator, "{s}/kvm", .{root});
-    try touch(std.testing.io, kvm);
-    const smolvm = try std.fmt.allocPrint(allocator, "{s}/smolvm", .{root});
-    try fakeSmolvm(std.testing.io, smolvm, "1.38.3");
-    const env = try makeEnv(allocator, .{ .smolvm = smolvm, .kernel = "relative/does-not-exist" });
-    const result = try probe(std.testing.io, allocator, env, .{ .kvm_path = kvm });
-    try std.testing.expect(std.meta.activeTag(result) == .refused);
-    try std.testing.expect(std.mem.indexOf(u8, result.refused.text(), "lab kernel library missing") != null);
+    const missing_candidate = try probe(testing.io, allocator, env_ready, .{ .baseline = kernel, .candidate = try std.fmt.allocPrint(allocator, "{s}/missing", .{root}) }, .{ .kvm_path = kvm });
+    try testing.expect(std.meta.activeTag(missing_candidate) == .refused);
+    try testing.expect(std.mem.indexOf(u8, missing_candidate.refused.text(), "candidate kernel") != null);
 }

@@ -1,25 +1,19 @@
 .{
     .name = .xsprof,
-    .version = "1.0.0",
+    .version = "2.0.0",
     .fingerprint = 0x923f1bb78cd792f4,
     .minimum_zig_version = "0.17.0",
-    .dependencies = .{
-        .xsui = .{
-            .path = "lib/xsui",
-        },
-    },
+    .dependencies = .{},
     .paths = .{
         "build.zig",
         "build.zig.zon",
         "src",
-        "lib",
         "tests",
         "tools",
         "qa",
         "schemas",
         "fixtures",
         "assets",
-        "packaging",
         "README.md",
         "SECURITY.md",
         "CHANGELOG.md",

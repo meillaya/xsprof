@@ -1,36 +1,9 @@
 # Third-party notices
 
-## nanoui
+The product contains no bundled third-party source code. It builds with the
+Zig standard library and runs smolvm as an external process; the Zig toolchain
+and smolvm carry their own licenses.
 
-The Objective-C runtime `msg` prototype pattern in
-`lib/xsui/src/native/objc.zig` is adapted from nanoui.
-
-MIT License
-
-Copyright (c) 2026 Rach Pradhan
-
-Permission is hereby granted, free of charge, to any person obtaining a copy
-of this software and associated documentation files (the "Software"), to deal
-in the Software without restriction, including without limitation the rights
-to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
-copies of the Software, and to permit persons to whom the Software is
-furnished to do so, subject to the following conditions:
-
-The above copyright notice and this permission notice shall be included in all
-copies or substantial portions of the Software.
-
-THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
-IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
-FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
-AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
-LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
-OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
-SOFTWARE.
-
-## JetBrains Mono
-
-Bundled under the SIL Open Font License 1.1; see `lib/xsui/assets/fonts/OFL.txt`.
-
-## xsprof
-
-xsprof itself is licensed under the MIT License; see `LICENSE`.
+The former native viewer (`lib/xsui`) and its bundled JetBrains Mono fonts and
+nanoui-derived Objective-C helper were removed with the 1.0 line and are not
+part of this tree.

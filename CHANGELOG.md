@@ -1,5 +1,45 @@
 # Changelog
 
+## 2.0.0 — 2026-12-04
+
+Product pivot: `main` is now a reproducible two-arm A/B lab for Linux
+scheduling changes. `xsprof ab SCENARIO --out DIR` boots a baseline and a
+candidate microVM, interleaves N runs, and decides against a measured noise
+floor. The 1.0 profiler/viewer line is archived on `archive/xsprof-1.0`.
+
+### Added
+
+- Two-arm A/B: each arm boots its own libkrunfw kernel library from its own
+  assembled `SMOLVM_LIB_DIR` and its own state directory; runs alternate arm
+  order so drift affects both.
+- `xsprof-workload`, a static x86_64-linux-musl periodic workload: per-CPU
+  pinned threads, absolute `CLOCK_MONOTONIC` deadlines, wake-to-run
+  p50/p99/p999/max, missed deadlines, optional spin load, no allocation in the
+  measured loop.
+- Decision layer: per-arm medians, baseline p99 run-to-run noise floor, and
+  PASS / FAIL / INCONCLUSIVE, with REFUSE for missing or inconsistent evidence.
+- Canonical evidence: per-run `workload.json` and `guest.json` (kernel, input
+  hashes, mutation ledger), optional `window.ndjson`, `lab/evidence.jsonl`,
+  `lab/compare.json`, and `report.md`.
+- `xsprof/ab-scenario/v1` schema with bounds and unknown-field refusal;
+  committed fixture at `fixtures/ab/smoke.scenario.json`.
+- `qa/version_sync.sh`: manifest, runtime, changelog, and README versions must
+  agree; wired into `build check`.
+
+### Removed
+
+- The viewer and host-profiler surface: `src/app/`, `src/platform/`,
+  `lib/xsui/`, `src/tui/`, `design/`, host record/daemon/incident verbs, the
+  branch-based lab, and their tests, screenshots, and packaging. Archived on
+  `archive/xsprof-1.0`; Debian packages, AppImages, and the display/media CI
+  jobs do not ship from `main`.
+
+### Verification
+
+- `./tools/zig build check`, `check-ci`, and `test` pass without KVM.
+- `./tools/zig build lab-smoke` runs the real A/B gate on a KVM host and is
+  not part of CI.
+
 ## 1.0.0 — 2026-12-04
 
 Stability release for the lab pivot: the pinned lab kernel now ships BTF, the

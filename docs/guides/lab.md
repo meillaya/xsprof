@@ -1,164 +1,145 @@
-# Lab mode quickstart
+# Two-arm A/B lab
 
-Record mode captures this host read-only. Lab mode runs Linux in a microVM with
-a tracing kernel, so you can change the machine, load eBPF, and still write the
-same canonical evidence.
-
-The VM is disposable. The host stays read-only. There is no podman or docker
-anywhere in this path.
+`xsprof ab` compares two Linux kernels (or one kernel with different per-arm
+sysctls) on the same synthetic scheduling workload.
 
 ## Prerequisites
 
-- Linux with `/dev/kvm` accessible to your user.
-- **smolvm 1.38.x** (daemonless microVM runtime), on `PATH` or in
-  `XSPROF_SMOLVM`.
-- The **lab kernel library**: build it once, or use the asset attached to a
-  release and point `XSPROF_LAB_KERNEL_LIB` at it.
-- The repository toolchain: `./tools/zig` (pinned 0.17.0).
+1. Linux with `/dev/kvm`.
+2. smolvm `1.38.x` on `PATH`, or `XSPROF_SMOLVM=/path/to/smolvm`.
+3. The baseline and candidate libkrunfw libraries. The repository recipe lives
+   in `lab/kernel/`; builds normally land at
+   `lab/kernel/build/libkrunfw/libkrunfw.so.5.5.0` and
+   `lab/kernel/build/candidate/libkrunfw/libkrunfw.so.5.5.0`. Any two compatible
+   libraries work; they are copied into per-arm `SMOLVM_LIB_DIR`s.
+4. The built binaries: `./tools/zig build` produces `zig-out/bin/xsprof`,
+   `zig-out/bin/xsprof-guest`, and `zig-out/bin/xsprof-workload`.
 
-Build the kernel (about five minutes, pins libkrunfw and Linux 6.18.60 with
-ftrace, tracefs, kprobes, and BPF events):
-
-```sh
-lab/kernel/build.sh
-lab/kernel/verify.sh     # optional: boots it and traces sched_switch
-```
-
-Build the agent and host binary:
+## One command
 
 ```sh
-./tools/zig build        # zig-out/bin/xsprof and the static xsprof-guest
+xsprof ab fixtures/ab/smoke.scenario.json --out out/
 ```
 
-## One scenario
+The command boots one baseline and one candidate VM per run, alternating which
+arm goes first, and prints the decision:
 
-```sh
-XSPROF_SMOLVM=/path/to/smolvm \
-./zig-out/bin/xsprof lab run fixtures/lab/sched-tunable.scenario.json --out /tmp/lab
+```
+ab: PASS out (baseline p99 42 us, candidate p99 45 us, delta 7.1%, noise 3.0%)
 ```
 
-The run boots the pinned kernel, mounts tracefs, records a bounded
-`sched_switch` window, applies `kernel.sched_rr_timeslice_ms=200` inside the
-guest, verifies it, records, restores it, verifies the restore, then deletes the
-VM. The output directory holds:
+Exit codes: `0` PASS, `1` FAIL, `2` usage, `3` INCONCLUSIVE, `4` REFUSE.
 
-```text
-window.ndjson              the canonical event window from the guest
-summary.json               metrics and the advisor input
-report.html                the human report
-trace.json                 Chrome Trace export
-lab/scenario.json          canonical scenario that produced the run
-lab/guest.json             kernel, perf_event_paranoid, tracefs proof
-lab/mutations.jsonl        before/after/restored for the sysctl ledger
+## Scenario reference
+
+`xsprof/ab-scenario/v1`, canonical JSON, 64 KiB maximum, unknown fields
+refused. Relative paths resolve against the current working directory.
+
+| field | meaning | bounds |
+|:---|:---|:---|
+| `schema` | contract discriminator | `xsprof/ab-scenario/v1` |
+| `runs` | runs per arm (interleaved) | 1..20 |
+| `vm.image` | smolvm image | 1..128 chars, e.g. `alpine` |
+| `vm.cpus` | guest CPUs | 1..64 |
+| `vm.memory_mib` | guest memory | 128..131072 |
+| `baseline.kernel_lib` | baseline libkrunfw | 1..1024 chars |
+| `candidate.kernel_lib` | candidate libkrunfw | 1..1024 chars |
+| `baseline.mutations` / `candidate.mutations` | optional sysctls | ≤8 each |
+| `workload.threads` | periodic threads | 1..64 |
+| `workload.period_us` | period | 100..1,000,000 µs |
+| `workload.seconds` | measured window | 1..600 s |
+| `workload.warmup_seconds` | discarded warmup | 0..600, less than `seconds` |
+| `workload.load_threads` | optional spin load | 0..64 |
+| `capture.tracepoints` | optional recorder events | 1..3; `sched/sched_switch` required |
+| `decide.wakeup_p99_max_regression_pct` | allowed candidate p99 regression | 0..1000 |
+| `decide.missed_deadline_max` | absolute candidate missed-deadline limit | 0..1e9 |
+| `decide.throughput_min_ratio` | optional candidate/baseline period ratio | 0..1 |
+
+Mutations are `{"id", "kind": "sysctl", "key", "value"}`. Keys are exactly
+`kernel.sched_*` or `vm.*`; values are decimal strings. 2.0.0 applies sysctls
+only and refuses other kinds. Every mutation is applied, verified, and
+restored inside the arm's guest; a failed apply or restore refuses the run.
+
+`capture` runs the static guest recorder beside the workload and stores the
+window under the run directory. Without it, the workload's own measurements
+are the evidence.
+
+## Evidence
+
+```
+out/
+  baseline/run-1/workload.json
+  baseline/run-1/guest.json
+  baseline/run-1/window.ndjson          (capture only)
+  candidate/run-N/...
+  lab/scenario.json
+  lab/evidence.jsonl
+  lab/compare.json
+  report.md
 ```
 
-Nothing in `lab/` claims host mutation: the event rows keep
-`host_mutation=false`, and the ledger says the change was guest-only and
-restored.
+- `workload.json` is written by the guest runner: config, per-thread sample
+  and missed counts, aggregate p50/p99/p999/max wake-to-run microseconds, and
+  elapsed measured microseconds.
+- `guest.json` is written by the host from the guest's own facts: kernel
+  (`uname -r`), cmdline, kernel library and hashes, and the mutation ledger.
+- `lab/evidence.jsonl` has one canonical row per arm/run, ordered run then
+  baseline/candidate, with the kernel and workload hashes and the metrics.
+- `lab/compare.json` has the per-arm medians, the p99 noise floor, the deltas,
+  the scenario thresholds, and the decision reasons.
+- `report.md` is the short human summary.
 
-## eBPF beside the recorder
+## Decision
 
-```sh
-XSPROF_SMOLVM=/path/to/smolvm \
-./zig-out/bin/xsprof lab run fixtures/lab/bpf-sched.scenario.json --out /tmp/bpf
-```
-
-The scenario declares bpftrace programs. The guest installs bpftrace, runs each
-program beside the recorder, and stops them with SIGINT so maps dump. Evidence
-adds `lab/bpf.jsonl` plus `lab/bpf/<id>.{bt,txt,err}` with the program hash,
-attach outcome, exit status, and sizes. A program that fails to attach refuses
-the run; it is never logged as a partial success.
-
-The lab kernel also carries BTF (`/sys/kernel/btf/vmlinux` in the guest), so
-CO-RE field access works: `fixtures/lab/btf-core.scenario.json` runs
-`kprobe:try_to_wake_up { @[str(((struct task_struct *)arg0)->comm)] = count(); }` beside the recorder, and
-`qa/lab_smoke.sh` requires that row to attach with non-empty map output.
-
-BPF LSM is enabled in the kernel (`CONFIG_BPF_LSM`, `bpf` in `CONFIG_LSM`),
-but bpftrace has no LSM probe type (PR #1347 was closed unmerged and issue
-#4182 is open), so `lsm:` probes need a libbpf or bpftool loader and are not
-part of 1.0.
-
-## A/B on a branch
-
-```sh
-XSPROF_SMOLVM=/path/to/smolvm \
-./zig-out/bin/xsprof lab ab fixtures/lab/ab-sched.scenario.json --out /tmp/ab
-```
-
-The source starts branchable and records an unmutated baseline. smolvm then
-branches the running VM into a CoW child, the scenario's mutations apply only in
-the child, and the child records the branch window. Both VMs are deleted, child
-first. Evidence keeps both windows, both incident bundles, `lab/branches.jsonl`,
-the branch mutation ledger, and a standard `xsprof/compare/v1` report.
-
-## Portable replay (no KVM)
-
-`qa/unkernel_replay.sh` runs the aarch64 CLI and the canonical analysis inside
-Debian 13 aarch64 under [unkernel](https://github.com/pithings/unkernel), a
-Linux kernel compiled to WebAssembly. It needs no `/dev/kvm` and no container
-runtime; Node 24 with WebAssembly JSPI does the work.
-
-```sh
-UNKERNEL_DIR=/path/to/unkernel sh qa/unkernel_replay.sh
-```
-
-The gate cross-builds the CLI with the release flags (`-Doptimize=ReleaseSafe
--Dcpu=baseline -Dtarget=aarch64-linux-gnu`), boots the Debian image the
-checkout's release pins, mounts this repository read-only and a scratch
-directory read-write over 9p, and runs `xsprof version`, `why --json`, `why`,
-and `metrics --json` on `fixtures/ui/latency-mixed.ndjson` inside the guest.
-It asserts the guest bytes are canonical wire with the fixture's expected
-report (50 events, `render:4300 -> dispatcher:4100` at 2 ms, dispatcher p95
-2 ms, the seven rule states), so a portable build that silently changes the
-analysis fails instead of passing on exit status alone.
-
-Exit 0 is PASS, 1 FAIL, and 2 SKIP with a reason: no Node 24 with JSPI, no
-unkernel checkout or bundle, no Debian image and no network. `UNKERNEL_DIR`
-names the checkout (the gate also looks in the usual lab locations),
-`UNKERNEL_DISTRO_IMAGE` names an image file, `XSPROF_AARCH64_BIN` reuses a
-prebuilt aarch64 CLI, `UNKERNEL_TIMEOUT` bounds the guest run, and
-`UNKERNEL_NO_FETCH=1` refuses the one-time image download. The exact log path
-is printed; it holds the guest console, the guest facts, and both canonical
-reports.
-
-The lane is opt-in and not part of `check` or `check-ci` (network, Node 24,
-and the image on first use). It proves the binary and the analysis are
-portable; it does not exercise the capture path. Tracefs, eBPF, and the smolvm
-VM still need KVM and `qa/lab_smoke.sh`.
+The baseline's p99 run-to-run spread is the noise floor. A candidate p99
+regression is a FAIL only when it exceeds both the scenario threshold and the
+noise floor; above the threshold but inside the noise is INCONCLUSIVE. A
+candidate above `missed_deadline_max` fails, as does a throughput ratio below
+`throughput_min_ratio`. Fewer than two runs per arm cannot establish a noise
+floor and is INCONCLUSIVE. Missing or inconsistent metrics refuse.
 
 ## Refusals
 
-Every missing piece is an explicit refusal with a reason, never a silent
-fallback or a fabricated window:
+- no `/dev/kvm`;
+- smolvm missing or not `1.38.x`;
+- baseline or candidate kernel library missing;
+- guest agent or workload runner missing/non-executable;
+- guest create/start/exec failure, or the workload/recorder failing;
+- a missing or invalid `workload.json`, or metrics inconsistent with the
+  scenario;
+- a kernel that changes between runs of the same arm;
+- identical arms (same kernel hash and same mutation set).
 
-- no `/dev/kvm`, no smolvm 1.38.x, no lab kernel library, no guest agent;
-- a guest without `/sys/kernel/tracing`, which means smolvm ignored
-  `SMOLVM_LIB_DIR` and booted its stock kernel;
-- tracefs without `sched_switch`;
-- a mutation outside `kernel.sched_*` or `vm.*`, or one that does not verify;
-- a branch smolvm rejects, a child that never becomes ready, mismatched kernels,
-  or a `bpf` scenario passed to `lab ab` (the eBPF lane is single-VM).
+Refusals happen before the output directory is created where possible. Every
+created VM is stopped and deleted before the command returns.
 
-## Replay a lab window
+## Environment
 
-No new viewer route is needed: a lab window is canonical `xsprof/event/v1`.
+| variable | purpose |
+|:---|:---|
+| `XSPROF_SMOLVM` | smolvm path when it is not on `PATH` |
+| `XSPROF_GUEST_BIN` | guest agent (default `zig-out/bin/xsprof-guest`) |
+| `XSPROF_WORKLOAD_BIN` | workload runner (default `zig-out/bin/xsprof-workload`) |
+
+## Host gate
 
 ```sh
-xsprof ui --replay /tmp/lab/window.ndjson          # or ab/baseline.ndjson
-xsprof why --input /tmp/lab/window.ndjson          # causal report
+./tools/zig build lab-smoke
+# or: sh qa/lab_smoke.sh
 ```
 
-The existing timeline and reports work unchanged; a dedicated Lab screen waits
-for `ui-spec/v2`.
+Runs the committed smoke scenario against the candidate kernel and asserts a
+PASS decision plus the full evidence tree. Needs KVM, smolvm, and both kernel
+builds; it is not part of `check` or `check-ci`.
 
-## Limits
+## Troubleshooting
 
-M1 records `workload.seconds`; it validates and stores `workload.argv` but does
-not launch the workload yet, and `assert` is not evaluated. The viewer has no
-lab route until `ui-spec/v2`; evidence is read from the files and the existing
-reports.
-
-Details: [lab experiments](../architecture/lab-experiments.md), the
-[lab threat model](../safety/lab-threat-model.md), and the kernel recipe in
-`lab/kernel/README.md`.
+- **`REFUSE: no /dev/kvm`** — the backend is KVM-only.
+- **`REFUSE: smolvm ... is not supported`** — install 1.38.x or set
+  `XSPROF_SMOLVM`.
+- **`REFUSE: baseline/candidate kernel library missing`** — build the kernels
+  or point `kernel_lib` at existing libraries.
+- **`REFUSE: the <arm> arm failed: ...`** — read the guest line; a missing
+  tracepoint, failed sysctl, or workload failure is named there.
+- **`INCONCLUSIVE`** — increase `runs`, reduce background load, or widen the
+  scenario thresholds only if that is scientifically justified.

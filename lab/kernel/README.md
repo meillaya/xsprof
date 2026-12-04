@@ -50,6 +50,39 @@ unmerged and issue #4182 "Add support for LSM hooks" is open. `lsm:file_open`
 therefore does not exist in the lab; LSM attach needs a libbpf or bpftool
 loader and is planned for a later release.
 
+## Variants
+
+`build.sh` builds two libraries from one recipe; they are the two arms of an
+`xsprof ab` scenario and differ only by a config overlay:
+
+| variant | preemption | HZ | output |
+| --- | --- | --- | --- |
+| baseline (default) | `PREEMPT_NONE` with `PREEMPT_DYNAMIC=y` | 250 | `build/libkrunfw/libkrunfw.so.5.5.0` |
+| candidate | static `PREEMPT=y`, `PREEMPT_DYNAMIC` off | 1000 | `build/candidate/libkrunfw/libkrunfw.so.5.5.0` |
+
+```sh
+lab/kernel/build.sh                    # baseline
+lab/kernel/build.sh --variant candidate
+```
+
+`XSPROF_LAB_KERNEL_VARIANT` is the env equivalent, and
+`XSPROF_LAB_KERNEL_BUILD` moves the build root (the candidate stays under
+`<root>/candidate`). Each variant keeps its own checkout, so switching never
+mixes applied patches.
+
+`config-candidate.patch` applies after `config-xsprof.patch`. Disabling
+`PREEMPT_DYNAMIC` is what makes the candidate a static full-preempt kernel
+instead of a dynamic kernel that defaults to none; together with 1000 Hz it
+changes wakeup and preemption behavior while every device, tracing, BPF, and
+BTF option stays as in the baseline. The overlay also sets
+`CONFIG_LOCALVERSION="-xsprof-candidate"`, so the guest's `uname -r` names the
+arm in the A/B evidence (`XSPROF kernel=`), which otherwise reads `6.18.60` for
+both.
+
+For an A/B run, give each arm its own `SMOLVM_LIB_DIR` with `libkrun.so`,
+`libkrun.so.2`, and that arm's `libkrunfw.so.5`; never share a lib dir or a VM
+between the arms.
+
 ## Build
 
 ```sh
@@ -57,10 +90,10 @@ lab/kernel/build.sh
 ```
 
 Pins libkrunfw at commit `db0518617a013fa4af34722aaa7268962b31085b` (libkrunfw
-5.5.0, Linux 6.18.60), applies both patches, builds with the host compiler, and
-leaves `build/libkrunfw/libkrunfw.so.5.5.0`. `bc` comes from Nix when the host
-lacks it; `pyelftools` comes from a build-local venv. `pahole` must be on
-`PATH`; 1.32 built this kernel.
+5.5.0, Linux 6.18.60), applies the base patches (and the candidate overlay when
+selected), builds with the host compiler, and leaves the variant's library.
+`bc` comes from Nix when the host lacks it; `pyelftools` comes from a
+build-local venv. `pahole` must be on `PATH`; 1.32 built these kernels.
 
 ## Verify
 
@@ -78,16 +111,22 @@ the `btf-core` scenario and requires its CO-RE row to attach with non-empty
 map output.
 
 Recorded on 2026-12-04 on the CachyOS host with gcc 16.2.1 and pahole 1.32:
-`vmlinux` is 39,383,064 bytes after the strip, its `.BTF` section is 4,595,737
-bytes, no `.debug_*` section remains, `bpftool btf dump file vmlinux` reads
-247,825 lines, and the library payload contains the section. The library is
-31,786,688 bytes with sha256
-`0034cb22c1c397865ae0cd4998ebc1dede6a3bddc912c29430955ab445c16e80`, 6,291,456
+
+| variant | vmlinux after strip | `.BTF` | library | sha256 |
+| --- | ---: | ---: | ---: | --- |
+| baseline | 39,383,064 | 4,595,737 | 31,786,688 | `0034cb22c1c397865ae0cd4998ebc1dede6a3bddc912c29430955ab445c16e80` |
+| candidate | 39,393,240 | 4,594,882 | 31,852,224 | `11c1eb80fa12f3045eb4f309f4552100c2f4bc234dee5f52fad5c54ddbd9ab8b` |
+
+Both have zero `.debug_*` sections after the strip, a valid `.BTF` section that
+`bpftool btf dump` reads, and that section inside the kernel payload (the
+candidate's banner reads `6.18.60-xsprof-candidate`). The baseline is 6,291,456
 bytes over the earlier 25,495,232-byte build at this pin: 4,595,737 bytes of
 `.BTF`, 1,680,420 bytes of `bin2cbundle.py` alignment padding from the larger
-RX segment, and the rest section growth and rounding. A different compiler
-produces a different hash, so treat
-that value as the build record, not a reproducibility claim.
+RX segment, and the rest section growth and rounding. The candidate is 64 KiB
+larger than the baseline: its raw bundle is 12,288 bytes larger and crosses
+into the next 64 KiB rounding step, and its `.BTF` is 855 bytes smaller. A
+different compiler produces a different hash, so treat these as build records,
+not reproducibility claims.
 
 Earlier tracing evidence (2026-12-03) still holds: the guest registered
 `/sys/kernel/tracing` and `/sys/kernel/debug`, `bpftrace 0.27.1` filled a
@@ -104,7 +143,7 @@ command must apply the same rule and REFUSE, never boot the stock kernel.
 ## Distribution
 
 The built library is a release asset, not a tracked file; the repository size
-budget forbids a 31 MiB binary. The recipe, the pinned commit, and both patches
-are tracked so anyone can rebuild it. libkrunfw and the Linux kernel are
+budget forbids a 31 MiB binary. The recipe, the pinned commit, and the patches
+are tracked so anyone can rebuild either variant. libkrunfw and the Linux kernel are
 GPL-2.0 only; a distributed binary must be accompanied by the corresponding
 source, which is this recipe plus the pinned upstream trees.

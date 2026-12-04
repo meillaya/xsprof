@@ -1,197 +1,198 @@
-<p align="center">
-  <picture><source media="(prefers-color-scheme: dark)" srcset="assets/logo.svg"><img src="assets/logo-light.svg" alt="xsprof logo" width="420"></picture>
-  <br>
-  <b>A trust-first Linux evidence tool: read-only recording, a VM lab, and an optional native viewer.</b>
-</p>
+# xsprof
 
-<p align="center">
-  <a href="https://github.com/meillaya/xsprof/actions/workflows/zig-ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/meillaya/xsprof/zig-ci.yml?style=flat-square&label=zig-ci" alt="zig-ci status"></a>
-  <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-72d487?style=flat-square" alt="MIT license"></a>
-  <img src="https://img.shields.io/badge/version-1.0.0-58d7e8?style=flat-square" alt="version 1.0.0">
-</p>
+**A reproducible two-arm A/B lab for Linux scheduling changes.**
 
-<p align="center">
-  <picture><source media="(prefers-color-scheme: dark)" srcset="design/screenshots/native/dark/home.png"><img src="design/screenshots/native/light/home.png" alt="Home: source selection, capability state, safety contract" width="49%"></picture>
-  <picture><source media="(prefers-color-scheme: dark)" srcset="design/screenshots/native/dark/overview.png"><img src="design/screenshots/native/light/overview.png" alt="Overview: capability matrix, per-CPU lanes, evidence" width="49%"></picture>
-</p>
+`xsprof` boots the same periodic workload on two microVMs — a baseline and a
+candidate — each with its own kernel library, interleaves the runs, measures
+wake-to-run latency and missed deadlines from inside the guest, and decides
+**PASS / FAIL / INCONCLUSIVE** against a measured noise floor.
 
-`xsprof` records Linux scheduler and memory evidence read-only, keeps a bounded
-rolling window on disk, and hands you an offline evidence bundle after an
-incident. It never writes scheduler or memory policy on the host, never opens a
-network socket, and every serialized record carries `host_mutation=false`. Lab
-mode runs a disposable Linux VM where declared sysctls and eBPF are legal, and
-brings the same canonical evidence back. The native viewer is optional: the
-recorder, the CLI, the lab, and the evidence bundle are the product.
+The host only orchestrates. Every mutation happens inside a guest VM, and the
+host writes canonical evidence next to the two windows.
 
-## 5-minute quickstart
+> The 1.0 profiler/viewer release is archived on the `archive/xsprof-1.0`
+> branch. `main` is the A/B product line.
 
-```sh
-xsprof record --duration 10s --output session.ndjson   # needs perf permissions
-xsprof why --input session.ndjson                      # root-cause report
-# rolling recorder + offline incident bundle
-sudo xsprof daemon --foreground --dir /var/lib/xsprof --retain 10m --max-bytes 2G
-sudo xsprof incident --last 10m --dir /var/lib/xsprof --out incident/
-xsprof verify --dir /var/lib/xsprof --json             # segment/state verification
-```
+Current release: **2.0.0** (2026-12-04).
 
-The incident folder is self-contained and offline: `window.ndjson`,
-`summary.json`, `report.html`, and a Chrome Trace `trace.json` (open it in
-Perfetto or `chrome://tracing`; no xsprof server is involved). Without perf
-permissions, `xsprof doctor --json`, `xsprof pressure --json`, and
-`xsprof cgroup --json` still report read-only host state.
+## Why
 
-Live capture needs Linux perf tracepoints plus `CAP_PERFMON` (or
-`perf_event_paranoid <= 1`) and readable tracefs — see
-[recording permissions](docs/guides/capture-permissions.md). The tool shows
-`SKIP`/`REFUSE` with the exact reason and never elevates.
+A scheduler change is a distribution shift, not a single number. Boot-to-boot
+and run-to-run variance is often larger than the effect you are chasing.
+`xsprof` therefore:
 
-## Latency forensics in three commands
+- boots **both kernels as separate microVMs** (no branch/cross-kernel reuse);
+- runs the same workload with absolute `CLOCK_MONOTONIC` deadlines;
+- **interleaves** baseline/candidate runs so drift affects both arms;
+- compares per-arm **medians** and only calls a regression a FAIL when it
+  exceeds both the scenario threshold and the **baseline noise floor**;
+- writes the raw per-run workload JSON, so the decision can be audited.
 
-No VM, root, or perf permissions needed: replay the committed scheduler
-captures below and read the same reports a live incident produces.
+## Requirements
+
+- Linux with `/dev/kvm`.
+- [smolvm](https://github.com/smol-machines/smolvm) `1.38.x` (KVM microVMs).
+- Two libkrunfw kernel libraries: a baseline and a candidate. The repository's
+  kernel recipe lives in `lab/kernel/`; builds land in
+  `lab/kernel/build/libkrunfw/` and `lab/kernel/build/candidate/`.
+- Zig 0.17.0 (the repository pins it through `./tools/zig`).
+- Optional: Nix (`nix build .#xsprof`).
+
+## Build
 
 ```sh
-# 1. Explain waits, off-CPU causes, preemption, and wakeup chains
-xsprof why --input fixtures/ui/latency-mixed.ndjson
-#    OFF-CPU CAUSES / PREEMPTION / CRITICAL CHAINS are the v0.7 causal sections
-
-# 2. Read the canonical metrics behind the report (schema xsprof/metrics/v1)
-xsprof metrics --input fixtures/ui/latency-mixed.ndjson --json
-
-# 3. Turn repeated captures into a regression decision (schema xsprof/compare/v1)
-xsprof compare --base fixtures/real/scheduler-mix.ndjson --base fixtures/real/scheduler-mix.ndjson \
-  --candidate fixtures/real/scheduler-mix.ndjson --candidate fixtures/real/scheduler-mix.ndjson \
-  --min-runs 2 --json
+./tools/zig build
 ```
 
-`why --json` exposes the same data as `latency` (`offcpu_samples`,
-`offcpu_unresolved`, `causes[]`, `preemptions`, `chains[]`) so it can feed
-automation. `compare` gates on wakeup-to-run/off-CPU latency and scheduler
-counters with an empirical run-to-run noise floor; exit `3` means a reportable
-regression, `1` means the data was not comparable (unknown is not a pass).
-Walk one incident end to end in
-[latency forensics](docs/guides/latency-forensics.md); the replay study
-workloads for a disposable VM live in
-[qa/studies](qa/studies/README.md).
+This installs three binaries:
 
-## Lab mode (VM)
+| binary | purpose |
+|:---|:---|
+| `zig-out/bin/xsprof` | host CLI: scenario, smolvm, evidence, decision |
+| `zig-out/bin/xsprof-guest` | static guest capture agent (optional window) |
+| `zig-out/bin/xsprof-workload` | static periodic-workload runner (guest) |
 
-Record mode never mutates this host. Lab mode boots a Linux VM with the pinned
-tracing kernel, so declared sysctls and eBPF are legal inside the guest. No
-podman or docker; the VM is deleted after the run.
+The two guest binaries are static x86_64-linux-musl and are mounted into the
+VM from the host share.
+
+## Run
 
 ```sh
-lab/kernel/build.sh                              # once: the tracing kernel
-xsprof lab run fixtures/lab/sched-tunable.scenario.json --out /tmp/lab
-xsprof lab run fixtures/lab/bpf-sched.scenario.json --out /tmp/bpf
-xsprof lab ab  fixtures/lab/ab-sched.scenario.json --out /tmp/ab
+xsprof ab fixtures/ab/smoke.scenario.json --out out/
 ```
 
-The run writes the normal incident bundle plus `lab/scenario.json`,
-`lab/guest.json`, and `lab/mutations.jsonl`; the eBPF lane adds `lab/bpf.jsonl`,
-and A/B adds `lab/branches.jsonl` and an `xsprof/compare/v1` report. Mutations
-are guest-only, allowlisted, and restored. Requires `/dev/kvm` and smolvm
-1.38.x; see [lab mode](docs/guides/lab.md).
+The committed fixture points at the kernel paths built by the lab recipe. A
+minimal scenario:
 
-## Viewer (optional)
-
-```sh
-xsprof                    # native window on a graphical Linux/macOS session
-xsprof demo               # bundled replay fixture
-xsprof ui --replay session.ndjson
-xsprof ui --follow-recorder /var/lib/xsprof   # read-only attach
-```
-
-There is no browser, WASM, or HTTP surface. macOS builds a viewer only (Metal
-window, replay/follow); macOS cannot capture scheduler events.
-
-## Install
-
-**Nix (Linux x86_64/aarch64, macOS arm64 viewer-only):**
-
-```sh
-nix run github:meillaya/xsprof -- record --duration 10s --output session.ndjson
-nix profile install github:meillaya/xsprof
-nix build .#xsprof                                # from a checkout
-```
-
-NixOS recorder service (disabled by default; unprivileged user with only
-`CAP_PERFMON` and `CAP_DAC_READ_SEARCH`):
-
-```nix
+```json
 {
-  inputs.xsprof.url = "github:meillaya/xsprof";
-  outputs = { nixpkgs, xsprof, ... }: {
-    nixosConfigurations.host = nixpkgs.lib.nixosSystem {
-      modules = [ xsprof.nixosModules.default { services.xsprof.recorder.enable = true; } ];
-    };
-  };
+  "schema": "xsprof/ab-scenario/v1",
+  "runs": 3,
+  "vm": {"image": "alpine", "cpus": 4, "memory_mib": 4096},
+  "baseline": {"kernel_lib": "lab/kernel/build/libkrunfw/libkrunfw.so.5.5.0"},
+  "candidate": {
+    "kernel_lib": "lab/kernel/build/candidate/libkrunfw/libkrunfw.so.5.5.0",
+    "mutations": [
+      {"id": "m1", "kind": "sysctl", "key": "kernel.sched_rr_timeslice_ms", "value": "100"}
+    ]
+  },
+  "workload": {"threads": 4, "period_us": 1000, "seconds": 10, "warmup_seconds": 2, "load_threads": 2},
+  "decide": {
+    "wakeup_p99_max_regression_pct": 10,
+    "missed_deadline_max": 0,
+    "throughput_min_ratio": 0.95
+  }
 }
 ```
 
-**Release artifacts:** Linux tarballs, Debian packages, and AppImages for
-x86_64 and aarch64 (`Xsprof-1.0.0-x86_64.AppImage`,
-`xsprof_1.0.0-1_amd64.deb`, `xsprof-1.0.0-linux-x86_64.tar.gz`), published with
-`SHA256SUMS` and Sigstore build provenance. Releases are cut from tags only;
-verify with `sha256sum -c` and `gh attestation verify <file> -R meillaya/xsprof`.
+`schema`, `runs`, `vm`, `baseline`, `candidate`, `workload`, and `decide` are
+required. `capture` and `mutations` are optional. Unknown fields are refused.
+Paths are resolved against the current directory unless absolute.
 
-**macOS is viewer-only and is not a release artifact.** Build it from source
-with Nix (`nix build .#xsprof` on aarch64-darwin); the binary is ad-hoc signed
-and not notarized. There is no signed app, cask, tap, or `.dmg`, and Gatekeeper
-will warn.
+### What the arms may change
 
-**From source:** `./tools/zig build`, then `./zig-out/bin/xsprof`. Zig 0.17.0 is
-pinned by `./tools/zig`. Linux with perf tracepoints (the project tests recent
-7.x kernels; run `xsprof doctor` on older ones) and runtime-loaded X11/GLX for
-the viewer; no third-party runtime dependencies.
+- **Kernel library**: each arm boots its own `kernel_lib` from its own
+  assembled `SMOLVM_LIB_DIR`. The arms never share a VM.
+- **Mutations**: per-arm `sysctl` entries, allowlisted to `kernel.sched_*` and
+  `vm.*`, applied and verified inside the guest and restored when the run ends.
+  An arm may have no mutations.
 
-## Verification
+### Optional capture
 
-```sh
-./tools/zig build check       # fast local gate: fmt, limits, contracts, unit+fuzz tests
-./tools/zig build check-ci    # CI gate: check + platform/media/repo-size/docs-links, no silent SKIPs
-./tools/zig build check-vm    # root-only live/service/retention gates, disposable Linux VM
+Add `"capture": {"tracepoints": ["sched/sched_switch", "sched/sched_wakeup"]}`
+and the guest recorder runs beside the workload, writing
+`<arm>/run-N/window.ndjson`. `sched/sched_switch` is required in the list.
+Without `capture`, the workload's own measurements are the evidence.
+
+## Pilot: trying a scheduler change
+
+1. Build or obtain two libkrunfw libraries: the baseline kernel and your
+   candidate. Point `baseline.kernel_lib` and `candidate.kernel_lib` at them;
+   keep `vm`, `workload`, and `decide` identical to the configuration you are
+   comparing against.
+2. Copy `fixtures/ab/smoke.scenario.json`, raise `runs` to at least 5, and
+   declare only the per-arm sysctl mutations you can justify. The two arms may
+   also differ only by kernel library.
+3. Run:
+
+   ```sh
+   ./tools/zig build
+   ./zig-out/bin/xsprof ab my.scenario.json --out out/
+   ```
+
+4. Read `out/report.md` for the decision, then `out/lab/compare.json` for the
+   per-arm medians, deltas, noise floor, and reasons. Open a per-run
+   `workload.json` when a number looks surprising; that is the raw evidence.
+5. Send feedback with the scenario file, `out/lab/`, `out/report.md`, the
+   kernel library SHA-256 hashes, and the exact smolvm version. Do not send VM
+   images or kernel builds.
+
+Small samples and a quiet host matter: fewer than two runs per arm is
+INCONCLUSIVE by construction, and background load inflates the noise floor.
+
+## Evidence
+
+```
+out/
+  baseline/run-1/workload.json      per-run canonical workload measurement
+  baseline/run-1/guest.json         kernel, hashes, mutation ledger
+  baseline/run-1/window.ndjson      only when capture is declared
+  candidate/run-N/...
+  lab/scenario.json                 canonical scenario
+  lab/evidence.jsonl                one row per arm/run
+  lab/compare.json                  deltas, noise floor, thresholds, decision
+  report.md                         short human report
 ```
 
-`check` and `check-ci` need no network and no privileges. `check-vm` needs a
-disposable KVM Linux host with readable tracefs; never run it on a production
-host. CI runs `check-ci` on Linux x86_64/aarch64 and `check` on macOS.
+`workload.json` (written by the guest) contains the config, per-thread sample
+counts, p50/p99/p999/max wake-to-run microseconds, missed deadlines, and the
+aggregate. `compare.json` is canonical JSON: per-arm medians, `wakeup_p99_pct`,
+`missed_deadlines`, `throughput_ratio`, `noise.wakeup_p99_pct`, the scenario
+thresholds, and the reasons behind the decision.
 
-## Known limits
+## Decision
 
-- **Read-only by design:** the seven advisor rules are suggestions only; xsprof
-  never applies, tunes, or fixes anything.
-- **Linux AT-SPI2 is not implemented:** the viewer exposes canonical
-  accessibility-tree JSON plus keyboard navigation and reports the AT-SPI2
-  bridge as `DEGRADED`. macOS VoiceOver needs a human-run audit before spoken
-  navigation can be claimed.
-- **Display limits:** the viewer renders at 1x (no Retina 2x), X11 IME/paste
-  parity is not implemented, and automation never opens a real window.
-- **Capture permissions are external:** enabling live capture is the operator's
-  decision; xsprof never elevates or changes kernel policy.
-- **Retention is workload-dependent:** the ten-minute age cap is bounded by the
-  byte budget and event rate; the recorder and `verify` report the actual
-  covered span, never the configured cap.
-- **No telemetry, ever:** feedback channels are opt-in and privacy-filtered
-  (see the [incident feedback form](.github/ISSUE_TEMPLATE/incident-feedback.yml)).
+- Regressions are only compared **against the baseline noise floor**, computed
+  as the baseline's p99 run-to-run spread. A change above the scenario
+  threshold but inside the noise floor is **INCONCLUSIVE**; above both is
+  **FAIL**.
+- `missed_deadline_max` is an absolute candidate limit.
+- `throughput_min_ratio` (optional) compares candidate/baseline completed
+  periods per second.
+- One run per arm cannot establish a noise floor and is **INCONCLUSIVE**.
+- Missing or inconsistent evidence is a **REFUSE**, never a decision on partial
+  data.
 
-## Documentation
+Exit codes: `0` PASS, `1` FAIL, `2` usage, `3` INCONCLUSIVE, `4` REFUSE.
 
-| Doc | Contents |
-|---|---|
-| [Quickstart](docs/guides/quickstart.md) | build, first capture, incident, recorder, viewer |
-| [Install](docs/guides/install.md) | Nix, NixOS module, AppImage, deb, tarball, macOS viewer |
-| [Recording permissions](docs/guides/capture-permissions.md) · [Flight recorder](docs/guides/flight-recorder.md) | `setcap`, daemon, retention, bundles |
-| [top & why](docs/guides/top-why.md) · [Compare in CI](docs/guides/compare-ci.md) | live ranking, root cause, regression gates |
-| [Lab mode](docs/guides/lab.md) | VM scenarios, guest mutations, eBPF, branch A/B |
-| [Architecture](docs/architecture/overview.md) · [Events](docs/architecture/events.md) · [Raw segment](docs/architecture/raw-segment-v1.md) · [Retention](docs/architecture/retention.md) | internals |
-| [Safety invariants](docs/safety/invariants.md) · [Maintaining](docs/maintaining.md) | contract, gates, release checklist |
-| [Linux](docs/platforms/linux.md) · [macOS viewer](docs/platforms/macos-viewer.md) · [Design contract](DESIGN.md) · [xsui](lib/xsui/README.md) | platform and viewer |
-| [History](docs/history/README.md) | superseded roadmaps and audits |
+## Refusals
+
+No `/dev/kvm`; missing/unsupported smolvm; missing kernel library; missing
+guest agent or workload runner; guest boot/exec failure; workload failure;
+missing/inconsistent metrics; a kernel that changes between runs of one arm;
+or identical arms (same kernel hash and same mutations). Refusals create no
+output directory before the probe, and every created VM is stopped and deleted.
+
+## Tests
+
+```sh
+./tools/zig build check          # format, limits, scripts, no-host-mutation, tests
+./tools/zig build test           # unit, schema, and workload tests
+./tools/zig build check-ci       # check + documentation links
+./tools/zig build lab-smoke      # KVM-only real A/B gate (not CI)
+```
+
+The fake-smolvm tests exercise the full two-arm lifecycle without KVM.
+
+## Safety
+
+The host is read-only: no scheduler policy, `/proc`, `/sys`, tracefs, or
+host BPF. Mutations are guest-only, declared in the scenario, and recorded.
+Guest-produced files are read through a verified boundary (regular file,
+non-following lstat, identity re-check, byte caps). No container runtime; no
+product network beyond smolvm pulling its image. See `SECURITY.md` and
+`docs/safety/`.
 
 ## License
 
-MIT — see [LICENSE](LICENSE). Bundled third-party notices (nanoui, JetBrains
-Mono) are in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
-
-<p align="center"><sub>Read-only by design · host_mutation=false everywhere</sub></p>
+See `LICENSE`. Security reports: `SECURITY.md`.

@@ -1,68 +1,38 @@
 #!/bin/sh
-# Keep the package manifest, runtime version, changelog, and README in lockstep.
+# Version lockstep gate.
 #
-# One version bump must update all four sources of truth:
-#   build.zig.zon        .version = "x.y.z"              package/dependency manifest
-#   src/core/version.zig pub const version = "x.y.z"     `xsprof version` runtime
-#   CHANGELOG.md         first "## <version>" heading    release notes
-#   README.md            mentions the current version    version badge/downloads
+# The release version lives in four places that must agree:
+#   * build.zig.zon          .version (the package manifest)
+#   * src/core/version.zig   pub const version (the runtime `xsprof version`)
+#   * CHANGELOG.md           the first `## <version>` release heading
+#   * README.md              the `Current release: **<version>**` line
 #
-# The release workflow preflight additionally requires the pushed `vX.Y.Z` tag
-# to equal this version. A version that reaches a release while README or the
-# changelog still name an older one is a published inconsistency, so this gate
-# is fail-closed. If README is ever rewritten to stop naming a version, this
-# gate must be changed in the same commit (do not silently drop the check).
+# The archived 1.0 line is not checked here; it keeps its own version.
 #
 # Usage: sh qa/version_sync.sh
-# Exit:  0 all four agree, 1 any mismatch or missing value.
+# Exit:  0 in lockstep, 1 a mismatch or an unreadable input.
 set -eu
 ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
-
 fail() {
-    echo "version_sync: FAIL ($*)" >&2
+    printf 'version_sync: FAIL: %s\n' "$*" >&2
     exit 1
 }
 
-[ -f "$ROOT/build.zig.zon" ] || fail "build.zig.zon missing"
-[ -f "$ROOT/src/core/version.zig" ] || fail "src/core/version.zig missing"
-[ -f "$ROOT/CHANGELOG.md" ] || fail "CHANGELOG.md missing"
-[ -f "$ROOT/README.md" ] || fail "README.md missing"
+zon=$(sed -n 's/^[[:space:]]*\.version = "\([^"]*\)",$/\1/p' "$ROOT/build.zig.zon" | head -n 1)
+[ -n "$zon" ] || fail "no .version in build.zig.zon"
+case "$zon" in
+    *[!0-9A-Za-z._+-]*) fail "unsafe version in build.zig.zon: '$zon'" ;;
+esac
 
-zon=$(sed -n 's/.*\.version = "\(.*\)".*/\1/p' "$ROOT/build.zig.zon" | head -1)
-src=$(sed -n 's/.*pub const version = "\(.*\)".*/\1/p' "$ROOT/src/core/version.zig" | head -1)
-changelog=$(awk '
-    /^##[[:space:]]+/ {
-        heading = $0
-        sub(/^##[[:space:]]+/, "", heading)
-        split(heading, parts, /[[:space:]]+/)
-        version = parts[1]
-        gsub(/^\[/, "", version)
-        gsub(/\]$/, "", version)
-        print version
-        exit
-    }' "$ROOT/CHANGELOG.md")
-readme_hits=$(grep -c -F -- "$zon" "$ROOT/README.md" 2>/dev/null || true)
+core=$(sed -n 's/^pub const version = "\([^"]*\)";$/\1/p' "$ROOT/src/core/version.zig" | head -n 1)
+[ -n "$core" ] || fail "no pub const version in src/core/version.zig"
+[ "$core" = "$zon" ] || fail "src/core/version.zig is '$core', build.zig.zon is '$zon'"
 
-[ -n "$zon" ] || fail "build.zig.zon has no .version"
-[ -n "$src" ] || fail "src/core/version.zig has no pub const version"
+changelog=$(awk '/^## / { sub(/^## /, ""); sub(/[[:space:]].*/, ""); print; exit }' "$ROOT/CHANGELOG.md")
+[ -n "$changelog" ] || fail "no '## <version>' heading in CHANGELOG.md"
+[ "$changelog" = "$zon" ] || fail "CHANGELOG.md starts at '$changelog', build.zig.zon is '$zon'"
 
-status=0
-if [ "$zon" != "$src" ]; then
-    echo "version_sync: build.zig.zon=$zon version.zig=$src" >&2
-    status=1
-fi
-if [ -z "$changelog" ]; then
-    echo "version_sync: CHANGELOG.md has no '## <version>' heading" >&2
-    status=1
-elif [ "$changelog" != "$zon" ]; then
-    echo "version_sync: CHANGELOG top heading=$changelog build.zig.zon=$zon" >&2
-    status=1
-fi
-if [ -z "$readme_hits" ] || [ "$readme_hits" -eq 0 ]; then
-    echo "version_sync: README.md does not mention $zon (update the version badge/download names)" >&2
-    status=1
-fi
-if [ "$status" -ne 0 ]; then
-    fail "version sources disagree"
-fi
-echo "version_sync: PASS ($zon; zon=runtime=changelog=README)"
+grep -Fq "Current release: **$zon**" "$ROOT/README.md" \
+    || fail "README.md lacks 'Current release: **$zon**'"
+
+printf 'version_sync: PASS (%s)\n' "$zon"

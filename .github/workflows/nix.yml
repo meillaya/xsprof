@@ -10,7 +10,6 @@ on:
       - "packaging/**"
       - "build.zig"
       - "build.zig.zon"
-      - "lib/**"
       - "src/**"
       - ".github/workflows/nix.yml"
   pull_request:
@@ -22,7 +21,6 @@ on:
       - "packaging/**"
       - "build.zig"
       - "build.zig.zon"
-      - "lib/**"
       - "src/**"
       - ".github/workflows/nix.yml"
   workflow_dispatch:

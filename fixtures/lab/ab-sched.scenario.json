@@ -1,1 +1,0 @@
-{"capture":{"tracepoints":["sched/sched_switch","sched/sched_wakeup"]},"mutations":[{"id":"m1","key":"kernel.sched_rr_timeslice_ms","kind":"sysctl","value":"200"}],"schema":"xsprof/lab-scenario/v1","vm":{"cpus":4,"image":"alpine","memory_mib":4096},"workload":{"argv":["sh","-c","sleep 30"],"seconds":5}}

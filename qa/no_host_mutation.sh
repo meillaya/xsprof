@@ -1,51 +1,36 @@
 #!/bin/sh
-# Static/no-write host gate. It fails on direct scheduler-policy syscalls and
-# on writes to /proc or /sys; VM-gated BPF lives only in capture/bpf.zig.
+# Host-side mutation gate for the A/B lab.
+#
+# The host CLI only parses, boots microVMs, copies evidence, and decides. It
+# must not change scheduler/memory policy, write /proc or /sys, or issue a BPF
+# syscall. The one allowlisted call is `sched_setaffinity` in the guest-only
+# `xsprof-workload` binary (built for x86_64-linux-musl and mounted into the
+# VM), which pins the measurement threads inside the guest.
+#
+# Usage: sh qa/no_host_mutation.sh
+# Exit:  0 clean, 1 a forbidden call/path was found.
 set -eu
 ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
-BIN=${XSPROF_BIN:-"$ROOT/zig-out/bin/xsprof"}
 fail=0
 
 scan() { # pattern label
-    if grep -RInE --include='*.zig' "$1" "$ROOT/src" >/tmp/xsprof_no_mutation.$$ 2>/dev/null; then
-        # The advisor's recommendation strings are documentation, not calls.
-        if grep -v 'advisor.zig' /tmp/xsprof_no_mutation.$$ | grep -q .; then
-            echo "no_host_mutation: $2" >&2
-            grep -v 'advisor.zig' /tmp/xsprof_no_mutation.$$ >&2
-            fail=1
-        fi
+    pattern=$1
+    label=$2
+    if grep -RInE --include='*.zig' "$pattern" "$ROOT/src" 2>/dev/null | grep -v 'src/workload/main.zig' | grep -q .; then
+        echo "no_host_mutation: $label" >&2
+        grep -RInE --include='*.zig' "$pattern" "$ROOT/src" 2>/dev/null | grep -v 'src/workload/main.zig' >&2 || true
+        fail=1
     fi
-    rm -f /tmp/xsprof_no_mutation.$$
 }
 
-scan 'std\.(os\.linux|posix)\.(sched_setaffinity|sched_setscheduler|sched_setattr|setpriority|ioprio_set|capset)\(' "direct scheduler/capability mutation syscall"
-scan 'createFileAbsolute\([^)]*"/sys|createFileAbsolute\([^)]*"/proc' "write path under /proc or /sys"
-scan 'openFileAbsolute\([^)]*"/sys[^"]*"[^)]*WRITE|openFileAbsolute\([^)]*"/proc[^"]*"[^)]*WRITE' "writable /proc or /sys handle"
-
-# The only BPF syscall is the VM-marker-gated gate; forbid it outside that file.
-if grep -RIn --include='*.zig' 'linux\.bpf' "$ROOT/src" 2>/dev/null |
-    grep -v 'capture/bpf.zig' | grep -q .; then
-    echo "no_host_mutation: BPF syscall outside the VM gate" >&2
+scan 'sched_setaffinity\(' 'sched_setaffinity outside the guest workload runner'
+scan 'sched_setscheduler\(|sched_setattr\(|setpriority\(|capset\(|ioprio_set\(' 'direct scheduler/capability mutation syscall'
+scan 'createFileAbsolute\([^)]*"/sys|createFileAbsolute\([^)]*"/proc' 'host write path under /proc or /sys'
+scan 'openFileAbsolute\([^)]*"/sys[^"]*"[^)]*WRITE|openFileAbsolute\([^)]*"/proc[^"]*"[^)]*WRITE' 'writable /proc or /sys handle'
+if grep -RIn --include='*.zig' 'linux\.bpf' "$ROOT/src" 2>/dev/null | grep -q .; then
+    echo 'no_host_mutation: host BPF syscall' >&2
     fail=1
 fi
 
-# Optional runtime assertion where strace is available. A short snapshot writes
-# its own output file only; no /proc or /sys write may appear.
-if command -v strace >/dev/null 2>&1 && [ -x "$BIN" ]; then
-    TMP=$(mktemp -d)
-    if strace -f -e trace=openat,open,creat,sched_setaffinity,sched_setscheduler,setpriority,bpf \
-        -o "$TMP/trace" "$BIN" doctor --json >/dev/null 2>&1; then
-        if grep -E 'O_WRONLY|O_RDWR' "$TMP/trace" | grep -E '"/proc/|"/sys/' >/dev/null; then
-            echo "no_host_mutation: runtime write to /proc or /sys" >&2
-            fail=1
-        fi
-        if grep -E 'sched_setaffinity|sched_setscheduler|setpriority|bpf\(' "$TMP/trace" >/dev/null; then
-            echo "no_host_mutation: runtime mutation syscall" >&2
-            fail=1
-        fi
-    fi
-    rm -rf "$TMP"
-fi
-
 [ "$fail" -eq 0 ] || exit 1
-echo "no_host_mutation: PASS"
+echo 'no_host_mutation: PASS'

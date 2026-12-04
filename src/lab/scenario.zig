@@ -1,52 +1,60 @@
-//! `xsprof/lab-scenario/v1`: the bounded scenario file of lab mode.
+//! `xsprof/ab-scenario/v1`: the bounded two-arm A/B scenario.
 //!
-//! Parsing happens once at the boundary. Sizes, types, field names, and the
-//! mutation allowlist are checked here, plus the optional guest bpftrace
-//! programs, with a one-line diagnostic for every rejection; unknown fields
-//! fail closed. The canonical writer emits the same document byte-stably
-//! (keys ascending, compact separators) so `lab/scenario.json` in the
-//! evidence bundle is reproducible from the input.
+//! Parsing happens once at the boundary. Sizes, field names, the sysctl
+//! allowlist, capture tracepoints, and the decision thresholds are checked
+//! here; unknown fields fail closed. The canonical writer emits the same
+//! document byte-stably (keys ascending, compact separators), so
+//! `lab/scenario.json` is reproducible from the input.
 
 const std = @import("std");
 const json = @import("../core/json.zig");
 
 const Writer = std.Io.Writer;
 
-pub const schema_version = "xsprof/lab-scenario/v1";
+pub const schema_version = "xsprof/ab-scenario/v1";
 pub const max_scenario_bytes = 64 * 1024;
 pub const max_depth = 32;
-pub const max_image_len = 128;
+pub const max_kernel_lib_len = 1024;
+pub const max_runs: u32 = 20;
 pub const max_cpus: u32 = 64;
 pub const max_memory_mib: u32 = 131072;
-pub const max_argv = 32;
-pub const max_arg_len = 1024;
-pub const max_argv_bytes = 8 * 1024;
-pub const max_seconds = 3600;
-pub const max_tracepoints = 16;
-pub const max_tracepoint_len = 64;
-pub const max_mutations = 16;
+pub const min_memory_mib: u32 = 128;
+pub const max_image_len = 128;
+pub const max_mutations = 8;
 pub const max_mutation_id_len = 64;
 pub const max_sysctl_key_len = 128;
 pub const max_sysctl_value_len = 32;
-pub const max_bpf_programs = 8;
-pub const max_bpf_id_len = 64;
-pub const max_bpf_program_bytes = 8192;
-pub const max_assert_entries = 16;
-pub const max_assert_key_len = 64;
+pub const max_tracepoints = 3;
+pub const max_tracepoint_len = 64;
+pub const max_threads: u32 = 64;
+pub const min_period_us: u32 = 100;
+pub const max_period_us: u32 = 1_000_000;
+pub const max_seconds: u32 = 600;
+pub const max_warmup_seconds: u32 = 600;
+pub const max_missed_deadline_max: u64 = 1_000_000_000;
+pub const max_regression_pct: u32 = 1000;
 
-/// Tracepoints M0's guest recorder can actually collect. A scenario naming
-/// any other event is refused before the VM boots instead of silently
-/// recording something else.
 pub const supported_tracepoints = [_][]const u8{
     "sched/sched_switch",
     "sched/sched_wakeup",
     "sched/sched_migrate_task",
 };
 
-/// Sysctls a scenario may write: `kernel.sched.*` and `vm.*`, by exact key.
 pub const sysctl_prefixes = [_][]const u8{ "kernel.sched_", "vm." };
 
 pub const Error = error{ InvalidJson, InvalidScenario, OutOfMemory };
+
+pub const ArmKind = enum {
+    baseline,
+    candidate,
+
+    pub fn name(self: ArmKind) []const u8 {
+        return switch (self) {
+            .baseline => "baseline",
+            .candidate => "candidate",
+        };
+    }
+};
 
 pub const Mutation = struct {
     id: []const u8,
@@ -54,33 +62,51 @@ pub const Mutation = struct {
     value: []const u8,
 };
 
-pub const BpfProgram = struct {
-    id: []const u8,
-    program: []const u8,
+pub const Arm = struct {
+    kernel_lib: []const u8,
+    mutations: []const Mutation,
 };
 
-pub const AssertMax = struct {
-    key: []const u8,
-    value: i64,
+pub const Workload = struct {
+    threads: u32,
+    period_us: u32,
+    seconds: u32,
+    warmup_seconds: u32,
+    load_threads: u32,
+};
+
+pub const Capture = struct {
+    tracepoints: []const []const u8,
+};
+
+pub const Decide = struct {
+    wakeup_p99_max_regression_pct: u32,
+    missed_deadline_max: u64,
+    throughput_min_ratio: ?f64,
 };
 
 pub const Scenario = struct {
     arena: std.heap.ArenaAllocator,
+    runs: u32,
     image: []const u8,
     cpus: u32,
     memory_mib: u32,
-    argv: []const []const u8,
-    seconds: u32,
-    tracepoints: []const []const u8,
-    mutations: []const Mutation,
-    /// Guest-only bpftrace programs. Empty is the M0 shape and is omitted
-    /// from the canonical document, so existing scenarios keep their bytes.
-    bpf: []const BpfProgram,
-    assert_max: []const AssertMax,
+    baseline: Arm,
+    candidate: Arm,
+    workload: Workload,
+    capture: ?Capture,
+    decide: Decide,
 
     pub fn deinit(self: *Scenario) void {
         self.arena.deinit();
         self.* = undefined;
+    }
+
+    pub fn arm(self: *const Scenario, kind: ArmKind) Arm {
+        return switch (kind) {
+            .baseline => self.baseline,
+            .candidate => self.candidate,
+        };
     }
 };
 
@@ -146,21 +172,16 @@ fn intOf(value: std.json.Value, what: []const u8, diag: *Diag) Error!i64 {
     };
 }
 
-fn stringArray(allocator: std.mem.Allocator, value: std.json.Value, what: []const u8, max_items: usize, max_len: usize, diag: *Diag) Error![]const []const u8 {
-    const array = switch (value) {
-        .array => |items| items,
-        else => return fail(diag, "{s} must be an array", .{what}),
+fn ratioOf(value: std.json.Value, what: []const u8, diag: *Diag) Error!f64 {
+    const number: f64 = switch (value) {
+        .integer => |number| @floatFromInt(number),
+        .float => |number| number,
+        else => return fail(diag, "{s} must be a number", .{what}),
     };
-    if (array.items.len > max_items) return fail(diag, "{s} has {d} entries (at most {d})", .{ what, array.items.len, max_items });
-    var out = std.ArrayList([]const u8).empty;
-    for (array.items, 0..) |item, index| {
-        const text = try stringOf(item, what, diag);
-        if (text.len == 0 or text.len > max_len) {
-            return fail(diag, "{s}[{d}] length {d} is outside 1..{d}", .{ what, index, text.len, max_len });
-        }
-        try out.append(allocator, text);
+    if (!std.math.isFinite(number) or number < 0.0 or number > 1.0) {
+        return fail(diag, "{s} must be within 0..1", .{what});
     }
-    return out.toOwnedSlice(allocator);
+    return number;
 }
 
 fn isIdentifier(text: []const u8) bool {
@@ -204,8 +225,80 @@ fn isSupportedTracepoint(text: []const u8) bool {
     return false;
 }
 
-/// Parse and validate one scenario document. On failure `diag` names the
-/// first problem; nothing has been written or executed.
+fn stringArray(allocator: std.mem.Allocator, value: std.json.Value, what: []const u8, max_items: usize, max_len: usize, diag: *Diag) Error![]const []const u8 {
+    const array = switch (value) {
+        .array => |items| items,
+        else => return fail(diag, "{s} must be an array", .{what}),
+    };
+    if (array.items.len == 0 or array.items.len > max_items) {
+        return fail(diag, "{s} has {d} entries (1..{d})", .{ what, array.items.len, max_items });
+    }
+    var out = std.ArrayList([]const u8).empty;
+    for (array.items, 0..) |item, index| {
+        const text = try stringOf(item, what, diag);
+        if (text.len == 0 or text.len > max_len) {
+            return fail(diag, "{s}[{d}] length {d} is outside 1..{d}", .{ what, index, text.len, max_len });
+        }
+        try out.append(allocator, text);
+    }
+    return out.toOwnedSlice(allocator);
+}
+
+fn parseArm(allocator: std.mem.Allocator, value: std.json.Value, what: []const u8, diag: *Diag) Error!Arm {
+    const object = try expectObject(value, what, diag);
+    try checkFields(object, &.{ "kernel_lib", "mutations" }, what, diag);
+    const kernel_lib = try stringOf(try field(value, "kernel_lib", diag), what, diag);
+    if (kernel_lib.len == 0 or kernel_lib.len > max_kernel_lib_len) {
+        return fail(diag, "{s}.kernel_lib length {d} is outside 1..{d}", .{ what, kernel_lib.len, max_kernel_lib_len });
+    }
+    if (std.mem.indexOfScalar(u8, kernel_lib, 0) != null) {
+        return fail(diag, "{s}.kernel_lib contains a NUL byte", .{what});
+    }
+
+    var mutations: []const Mutation = &.{};
+    if (object.get("mutations")) |mutations_value| {
+        const array = switch (mutations_value) {
+            .array => |items| items,
+            else => return fail(diag, "{s}.mutations must be an array", .{what}),
+        };
+        if (array.items.len == 0 or array.items.len > max_mutations) {
+            return fail(diag, "{s}.mutations has {d} entries (1..{d})", .{ what, array.items.len, max_mutations });
+        }
+        const parsed = try allocator.alloc(Mutation, array.items.len);
+        for (array.items, 0..) |item, index| {
+            const mutation = try expectObject(item, "mutation", diag);
+            try checkFields(mutation, &.{ "id", "key", "kind", "value" }, "mutation", diag);
+            const id = try stringOf(try field(item, "id", diag), "mutation.id", diag);
+            if (!isIdentifier(id) or id.len > max_mutation_id_len) {
+                return fail(diag, "{s}.mutations[{d}].id is not a 1..{d} identifier", .{ what, index, max_mutation_id_len });
+            }
+            for (parsed[0..index]) |earlier| {
+                if (std.mem.eql(u8, earlier.id, id)) return fail(diag, "duplicate mutation id \"{s}\" in {s}", .{ id, what });
+            }
+            const kind = try stringOf(try field(item, "kind", diag), "mutation.kind", diag);
+            if (!std.mem.eql(u8, kind, "sysctl")) {
+                return fail(diag, "{s}.mutations[{d}].kind must be \"sysctl\" (v0.1 applies sysctls only)", .{ what, index });
+            }
+            const key = try stringOf(try field(item, "key", diag), "mutation.key", diag);
+            if (key.len > max_sysctl_key_len or !isSysctlKey(key)) {
+                return fail(diag, "{s}.mutations[{d}].key \"{s}\" is outside the allowlist (kernel.sched_* and vm.*)", .{ what, index, key });
+            }
+            for (parsed[0..index]) |earlier| {
+                if (std.mem.eql(u8, earlier.key, key)) return fail(diag, "duplicate mutation key \"{s}\" in {s}", .{ key, what });
+            }
+            const mutation_value = try stringOf(try field(item, "value", diag), "mutation.value", diag);
+            if (!isSysctlValue(mutation_value)) {
+                return fail(diag, "{s}.mutations[{s}].value \"{s}\" is not a decimal sysctl value", .{ what, id, mutation_value });
+            }
+            parsed[index] = .{ .id = id, .key = key, .value = mutation_value };
+        }
+        mutations = parsed;
+    }
+    return .{ .kernel_lib = kernel_lib, .mutations = mutations };
+}
+
+/// Parse and validate one scenario document. On failure `diag` names the first
+/// problem; nothing has been written or executed.
 pub fn parse(allocator: std.mem.Allocator, text: []const u8, diag: *Diag) Error!Scenario {
     diag.len = 0;
     if (text.len == 0 or text.len > max_scenario_bytes) {
@@ -218,10 +311,13 @@ pub fn parse(allocator: std.mem.Allocator, text: []const u8, diag: *Diag) Error!
         return fail(diag, "scenario is not valid JSON", .{});
     };
     const root = try expectObject(parsed, "scenario", diag);
-    try checkFields(root, &.{ "assert", "bpf", "capture", "mutations", "schema", "vm", "workload" }, "scenario", diag);
+    try checkFields(root, &.{ "baseline", "candidate", "capture", "decide", "runs", "schema", "vm", "workload" }, "scenario", diag);
 
     const schema = try stringOf(try field(parsed, "schema", diag), "schema", diag);
     if (!std.mem.eql(u8, schema, schema_version)) return fail(diag, "schema must be \"{s}\"", .{schema_version});
+
+    const runs_i = try intOf(try field(parsed, "runs", diag), "runs", diag);
+    if (runs_i < 1 or runs_i > max_runs) return fail(diag, "runs must be 1..{d}", .{max_runs});
 
     const vm = try expectObject(try field(parsed, "vm", diag), "vm", diag);
     try checkFields(vm, &.{ "cpus", "image", "memory_mib" }, "vm", diag);
@@ -230,370 +326,275 @@ pub fn parse(allocator: std.mem.Allocator, text: []const u8, diag: *Diag) Error!
     const cpus_i = try intOf(try field(.{ .object = vm }, "cpus", diag), "vm.cpus", diag);
     if (cpus_i < 1 or cpus_i > max_cpus) return fail(diag, "vm.cpus must be 1..{d}", .{max_cpus});
     const memory_i = try intOf(try field(.{ .object = vm }, "memory_mib", diag), "vm.memory_mib", diag);
-    if (memory_i < 128 or memory_i > max_memory_mib) return fail(diag, "vm.memory_mib must be 128..{d}", .{max_memory_mib});
+    if (memory_i < min_memory_mib or memory_i > max_memory_mib) {
+        return fail(diag, "vm.memory_mib must be {d}..{d}", .{ min_memory_mib, max_memory_mib });
+    }
 
-    const workload = try expectObject(try field(parsed, "workload", diag), "workload", diag);
-    try checkFields(workload, &.{ "argv", "seconds" }, "workload", diag);
-    const argv = try stringArray(arena.allocator(), try field(.{ .object = workload }, "argv", diag), "workload.argv", max_argv, max_arg_len, diag);
-    var argv_bytes: usize = 0;
-    for (argv) |arg| argv_bytes += arg.len;
-    if (argv_bytes > max_argv_bytes) return fail(diag, "workload.argv totals {d} bytes (at most {d})", .{ argv_bytes, max_argv_bytes });
-    const seconds_i = try intOf(try field(.{ .object = workload }, "seconds", diag), "workload.seconds", diag);
+    const baseline = try parseArm(arena.allocator(), try field(parsed, "baseline", diag), "baseline", diag);
+    const candidate = try parseArm(arena.allocator(), try field(parsed, "candidate", diag), "candidate", diag);
+
+    const workload_object = try expectObject(try field(parsed, "workload", diag), "workload", diag);
+    try checkFields(workload_object, &.{ "load_threads", "period_us", "seconds", "threads", "warmup_seconds" }, "workload", diag);
+    const threads_i = try intOf(try field(.{ .object = workload_object }, "threads", diag), "workload.threads", diag);
+    if (threads_i < 1 or threads_i > max_threads) return fail(diag, "workload.threads must be 1..{d}", .{max_threads});
+    const period_i = try intOf(try field(.{ .object = workload_object }, "period_us", diag), "workload.period_us", diag);
+    if (period_i < min_period_us or period_i > max_period_us) {
+        return fail(diag, "workload.period_us must be {d}..{d}", .{ min_period_us, max_period_us });
+    }
+    const seconds_i = try intOf(try field(.{ .object = workload_object }, "seconds", diag), "workload.seconds", diag);
     if (seconds_i < 1 or seconds_i > max_seconds) return fail(diag, "workload.seconds must be 1..{d}", .{max_seconds});
+    const warmup_i = try intOf(try field(.{ .object = workload_object }, "warmup_seconds", diag), "workload.warmup_seconds", diag);
+    if (warmup_i < 0 or warmup_i > max_warmup_seconds) return fail(diag, "workload.warmup_seconds must be 0..{d}", .{max_warmup_seconds});
+    if (warmup_i >= seconds_i) return fail(diag, "workload.warmup_seconds must be less than workload.seconds", .{});
+    const load_i = if (workload_object.get("load_threads")) |value|
+        try intOf(value, "workload.load_threads", diag)
+    else
+        0;
+    if (load_i < 0 or load_i > max_threads) return fail(diag, "workload.load_threads must be 0..{d}", .{max_threads});
 
-    const capture = try expectObject(try field(parsed, "capture", diag), "capture", diag);
-    try checkFields(capture, &.{"tracepoints"}, "capture", diag);
-    const tracepoints = try stringArray(arena.allocator(), try field(.{ .object = capture }, "tracepoints", diag), "capture.tracepoints", max_tracepoints, max_tracepoint_len, diag);
-    if (tracepoints.len == 0) return fail(diag, "capture.tracepoints must not be empty", .{});
-    for (tracepoints, 0..) |tracepoint, index| {
-        if (!isSupportedTracepoint(tracepoint)) {
-            return fail(diag, "capture.tracepoints[{d}] \"{s}\" is not an M0 sched tracepoint", .{ index, tracepoint });
+    var capture: ?Capture = null;
+    if (root.get("capture")) |capture_value| {
+        const capture_object = try expectObject(capture_value, "capture", diag);
+        try checkFields(capture_object, &.{"tracepoints"}, "capture", diag);
+        const tracepoints = try stringArray(
+            arena.allocator(),
+            try field(capture_value, "tracepoints", diag),
+            "capture.tracepoints",
+            max_tracepoints,
+            max_tracepoint_len,
+            diag,
+        );
+        var has_switch = false;
+        for (tracepoints, 0..) |tracepoint, index| {
+            if (!isSupportedTracepoint(tracepoint)) {
+                return fail(diag, "capture.tracepoints[{d}] \"{s}\" is not a sched tracepoint", .{ index, tracepoint });
+            }
+            if (std.mem.eql(u8, tracepoint, "sched/sched_switch")) has_switch = true;
         }
-    }
-
-    var bpf: []const BpfProgram = &.{};
-    if (root.get("bpf")) |bpf_value| {
-        const bpf_array = switch (bpf_value) {
-            .array => |items| items,
-            else => return fail(diag, "bpf must be an array", .{}),
-        };
-        if (bpf_array.items.len == 0 or bpf_array.items.len > max_bpf_programs) {
-            return fail(diag, "bpf has {d} entries (1..{d})", .{ bpf_array.items.len, max_bpf_programs });
-        }
-        const programs = try arena.allocator().alloc(BpfProgram, bpf_array.items.len);
-        for (bpf_array.items, 0..) |item, index| {
-            const program_object = try expectObject(item, "bpf program", diag);
-            try checkFields(program_object, &.{ "id", "program" }, "bpf program", diag);
-            const id = try stringOf(try field(item, "id", diag), "bpf.id", diag);
-            if (!isIdentifier(id) or id.len > max_bpf_id_len) {
-                return fail(diag, "bpf[{d}].id is not a 1..{d} identifier", .{ index, max_bpf_id_len });
-            }
-            for (programs[0..index]) |earlier| {
-                if (std.mem.eql(u8, earlier.id, id)) return fail(diag, "duplicate bpf id \"{s}\"", .{id});
-            }
-            const program = try stringOf(try field(item, "program", diag), "bpf.program", diag);
-            if (program.len == 0 or program.len > max_bpf_program_bytes) {
-                return fail(diag, "bpf[{s}].program is {d} bytes (1..{d})", .{ id, program.len, max_bpf_program_bytes });
-            }
-            // A NUL cannot ride a shell heredoc or a text file; reject it at
-            // the boundary instead of producing a truncated program.
-            if (std.mem.indexOfScalar(u8, program, 0) != null) {
-                return fail(diag, "bpf[{s}].program contains a NUL byte", .{id});
-            }
-            programs[index] = .{ .id = id, .program = program };
-        }
-        bpf = programs;
+        if (!has_switch) return fail(diag, "capture.tracepoints must include sched/sched_switch", .{});
+        capture = .{ .tracepoints = tracepoints };
     }
 
-    const mutations_value = try field(parsed, "mutations", diag);
-    const mutations_array = switch (mutations_value) {
-        .array => |items| items,
-        else => return fail(diag, "mutations must be an array", .{}),
-    };
-    if (mutations_array.items.len == 0 or mutations_array.items.len > max_mutations) {
-        return fail(diag, "mutations has {d} entries (1..{d})", .{ mutations_array.items.len, max_mutations });
+    const decide_object = try expectObject(try field(parsed, "decide", diag), "decide", diag);
+    try checkFields(decide_object, &.{ "missed_deadline_max", "throughput_min_ratio", "wakeup_p99_max_regression_pct" }, "decide", diag);
+    const missed_i = try intOf(try field(.{ .object = decide_object }, "missed_deadline_max", diag), "decide.missed_deadline_max", diag);
+    if (missed_i < 0 or @as(u64, @intCast(missed_i)) > max_missed_deadline_max) {
+        return fail(diag, "decide.missed_deadline_max must be 0..{d}", .{max_missed_deadline_max});
     }
-    const mutations = try arena.allocator().alloc(Mutation, mutations_array.items.len);
-    for (mutations_array.items, 0..) |item, index| {
-        const mutation = try expectObject(item, "mutation", diag);
-        try checkFields(mutation, &.{ "id", "key", "kind", "value" }, "mutation", diag);
-        const id = try stringOf(try field(item, "id", diag), "mutation.id", diag);
-        if (!isIdentifier(id) or id.len > max_mutation_id_len) return fail(diag, "mutation[{d}].id is not a 1..{d} identifier", .{ index, max_mutation_id_len });
-        for (mutations[0..index]) |earlier| {
-            if (std.mem.eql(u8, earlier.id, id)) return fail(diag, "duplicate mutation id \"{s}\"", .{id});
-        }
-        const kind = try stringOf(try field(item, "kind", diag), "mutation.kind", diag);
-        if (!std.mem.eql(u8, kind, "sysctl")) return fail(diag, "mutation[{d}].kind must be \"sysctl\"", .{index});
-        const key = try stringOf(try field(item, "key", diag), "mutation.key", diag);
-        if (key.len > max_sysctl_key_len or !isSysctlKey(key)) {
-            return fail(diag, "mutation[{d}].key \"{s}\" is outside the allowlist (kernel.sched_* and vm.*)", .{ index, key });
-        }
-        for (mutations[0..index]) |earlier| {
-            if (std.mem.eql(u8, earlier.key, key)) return fail(diag, "duplicate mutation key \"{s}\"", .{key});
-        }
-        const value = try stringOf(try field(item, "value", diag), "mutation.value", diag);
-        if (!isSysctlValue(value)) return fail(diag, "mutation[{s}].value \"{s}\" is not a decimal sysctl value", .{ id, value });
-        mutations[index] = .{ .id = id, .key = key, .value = value };
+    const regression_i = try intOf(try field(.{ .object = decide_object }, "wakeup_p99_max_regression_pct", diag), "decide.wakeup_p99_max_regression_pct", diag);
+    if (regression_i < 0 or regression_i > max_regression_pct) {
+        return fail(diag, "decide.wakeup_p99_max_regression_pct must be 0..{d}", .{max_regression_pct});
     }
-
-    var assert_max = std.ArrayList(AssertMax).empty;
-    if (root.get("assert")) |assert_value| {
-        const assert_object = try expectObject(assert_value, "assert", diag);
-        try checkFields(assert_object, &.{"max"}, "assert", diag);
-        if (assert_object.get("max")) |max_value| {
-            const max_object = try expectObject(max_value, "assert.max", diag);
-            if (max_object.count() > max_assert_entries) return fail(diag, "assert.max has {d} entries (at most {d})", .{ max_object.count(), max_assert_entries });
-            var it = max_object.iterator();
-            while (it.next()) |entry| {
-                const key = entry.key_ptr.*;
-                if (key.len == 0 or key.len > max_assert_key_len) return fail(diag, "assert.max key length {d} is outside 1..{d}", .{ key.len, max_assert_key_len });
-                const value = try intOf(entry.value_ptr.*, "assert.max value", diag);
-                try assert_max.append(arena.allocator(), .{ .key = key, .value = value });
-            }
-            std.mem.sort(AssertMax, assert_max.items, {}, struct {
-                fn lessThan(_: void, a: AssertMax, b: AssertMax) bool {
-                    return std.mem.order(u8, a.key, b.key) == .lt;
-                }
-            }.lessThan);
-        }
-    }
-    const assert_slice = assert_max.items;
+    const throughput = if (decide_object.get("throughput_min_ratio")) |value|
+        try ratioOf(value, "decide.throughput_min_ratio", diag)
+    else
+        null;
 
     return .{
         .arena = arena,
+        .runs = @intCast(runs_i),
         .image = image,
         .cpus = @intCast(cpus_i),
         .memory_mib = @intCast(memory_i),
-        .argv = argv,
-        .seconds = @intCast(seconds_i),
-        .tracepoints = tracepoints,
-        .mutations = mutations,
-        .bpf = bpf,
-        .assert_max = assert_slice,
+        .baseline = baseline,
+        .candidate = candidate,
+        .workload = .{
+            .threads = @intCast(threads_i),
+            .period_us = @intCast(period_i),
+            .seconds = @intCast(seconds_i),
+            .warmup_seconds = @intCast(warmup_i),
+            .load_threads = @intCast(load_i),
+        },
+        .capture = capture,
+        .decide = .{
+            .wakeup_p99_max_regression_pct = @intCast(regression_i),
+            .missed_deadline_max = @intCast(missed_i),
+            .throughput_min_ratio = throughput,
+        },
     };
+}
+
+fn armValue(arm: Arm, mutations: []json.Value, entries: *[2]json.Entry) json.Value {
+    var count: usize = 0;
+    entries[count] = .{ .key = "kernel_lib", .value = .{ .string = arm.kernel_lib } };
+    count += 1;
+    if (arm.mutations.len != 0) {
+        entries[count] = .{ .key = "mutations", .value = .{ .array = mutations[0..arm.mutations.len] } };
+        count += 1;
+    }
+    return .{ .object = entries[0..count] };
 }
 
 /// Canonical bytes: keys strictly ascending, compact separators, trailing
 /// newline. This is the byte form saved as `lab/scenario.json`.
 pub fn writeCanonical(w: *Writer, scenario: Scenario) Writer.Error!void {
-    var tracepoint_values: [max_tracepoints]json.Value = undefined;
-    for (scenario.tracepoints, 0..) |tracepoint, index| {
-        tracepoint_values[index] = .{ .string = tracepoint };
-    }
-    var mutation_values: [max_mutations]json.Value = undefined;
-    var mutation_entries: [max_mutations][4]json.Entry = undefined;
-    for (scenario.mutations, 0..) |mutation, index| {
-        mutation_entries[index] = .{
+    var baseline_mutation_values: [max_mutations]json.Value = undefined;
+    var baseline_mutation_entries: [max_mutations][4]json.Entry = undefined;
+    for (scenario.baseline.mutations, 0..) |mutation, index| {
+        baseline_mutation_entries[index] = .{
             .{ .key = "id", .value = .{ .string = mutation.id } },
             .{ .key = "key", .value = .{ .string = mutation.key } },
             .{ .key = "kind", .value = .{ .string = "sysctl" } },
             .{ .key = "value", .value = .{ .string = mutation.value } },
         };
-        mutation_values[index] = .{ .object = &mutation_entries[index] };
+        baseline_mutation_values[index] = .{ .object = &baseline_mutation_entries[index] };
     }
-    var argv_values: [max_argv]json.Value = undefined;
-    for (scenario.argv, 0..) |arg, index| {
-        argv_values[index] = .{ .string = arg };
-    }
-    var bpf_values: [max_bpf_programs]json.Value = undefined;
-    var bpf_entries: [max_bpf_programs][2]json.Entry = undefined;
-    for (scenario.bpf, 0..) |program, index| {
-        bpf_entries[index] = .{
-            .{ .key = "id", .value = .{ .string = program.id } },
-            .{ .key = "program", .value = .{ .string = program.program } },
+    var candidate_mutation_values: [max_mutations]json.Value = undefined;
+    var candidate_mutation_entries: [max_mutations][4]json.Entry = undefined;
+    for (scenario.candidate.mutations, 0..) |mutation, index| {
+        candidate_mutation_entries[index] = .{
+            .{ .key = "id", .value = .{ .string = mutation.id } },
+            .{ .key = "key", .value = .{ .string = mutation.key } },
+            .{ .key = "kind", .value = .{ .string = "sysctl" } },
+            .{ .key = "value", .value = .{ .string = mutation.value } },
         };
-        bpf_values[index] = .{ .object = &bpf_entries[index] };
+        candidate_mutation_values[index] = .{ .object = &candidate_mutation_entries[index] };
     }
-    var top: [7]json.Entry = undefined;
-    var n: usize = 0;
-    if (scenario.assert_max.len != 0) {
-        // The canonical form keeps assert.max as a plain object of numbers.
-        var assert_object: [max_assert_entries]json.Entry = undefined;
-        for (scenario.assert_max, 0..) |entry, index| {
-            assert_object[index] = .{ .key = entry.key, .value = .{ .integer = entry.value } };
-        }
-        top[n] = .{ .key = "assert", .value = .{ .object = &[_]json.Entry{
-            .{ .key = "max", .value = .{ .object = assert_object[0..scenario.assert_max.len] } },
-        } } };
-        n += 1;
+    var baseline_entries: [2]json.Entry = undefined;
+    var candidate_entries: [2]json.Entry = undefined;
+    var decide_entries: [3]json.Entry = undefined;
+    var decide_count: usize = 0;
+    decide_entries[decide_count] = .{ .key = "missed_deadline_max", .value = .{ .unsigned = scenario.decide.missed_deadline_max } };
+    decide_count += 1;
+    if (scenario.decide.throughput_min_ratio) |ratio| {
+        decide_entries[decide_count] = .{ .key = "throughput_min_ratio", .value = .{ .float = ratio } };
+        decide_count += 1;
     }
-    if (scenario.bpf.len != 0) {
-        top[n] = .{ .key = "bpf", .value = .{ .array = bpf_values[0..scenario.bpf.len] } };
-        n += 1;
-    }
-    const capture_entry = [_]json.Entry{
-        .{ .key = "tracepoints", .value = .{ .array = tracepoint_values[0..scenario.tracepoints.len] } },
+    decide_entries[decide_count] = .{ .key = "wakeup_p99_max_regression_pct", .value = .{ .unsigned = scenario.decide.wakeup_p99_max_regression_pct } };
+    decide_count += 1;
+    var workload_entries = [_]json.Entry{
+        .{ .key = "load_threads", .value = .{ .unsigned = scenario.workload.load_threads } },
+        .{ .key = "period_us", .value = .{ .unsigned = scenario.workload.period_us } },
+        .{ .key = "seconds", .value = .{ .unsigned = scenario.workload.seconds } },
+        .{ .key = "threads", .value = .{ .unsigned = scenario.workload.threads } },
+        .{ .key = "warmup_seconds", .value = .{ .unsigned = scenario.workload.warmup_seconds } },
     };
-    top[n] = .{ .key = "capture", .value = .{ .object = &capture_entry } };
-    n += 1;
-    top[n] = .{ .key = "mutations", .value = .{ .array = mutation_values[0..scenario.mutations.len] } };
-    n += 1;
-    top[n] = .{ .key = "schema", .value = .{ .string = schema_version } };
-    n += 1;
-    const vm_entries = [_]json.Entry{
+    var vm_entries = [_]json.Entry{
         .{ .key = "cpus", .value = .{ .unsigned = scenario.cpus } },
         .{ .key = "image", .value = .{ .string = scenario.image } },
         .{ .key = "memory_mib", .value = .{ .unsigned = scenario.memory_mib } },
     };
+    var tracepoint_values: [max_tracepoints]json.Value = undefined;
+    var capture_entry: [1]json.Entry = undefined;
+    var top: [8]json.Entry = undefined;
+    var n: usize = 0;
+    top[n] = .{ .key = "baseline", .value = armValue(scenario.baseline, &baseline_mutation_values, &baseline_entries) };
+    n += 1;
+    top[n] = .{ .key = "candidate", .value = armValue(scenario.candidate, &candidate_mutation_values, &candidate_entries) };
+    n += 1;
+    if (scenario.capture) |capture| {
+        for (capture.tracepoints, 0..) |tracepoint, index| {
+            tracepoint_values[index] = .{ .string = tracepoint };
+        }
+        capture_entry[0] = .{ .key = "tracepoints", .value = .{ .array = tracepoint_values[0..capture.tracepoints.len] } };
+        top[n] = .{ .key = "capture", .value = .{ .object = &capture_entry } };
+        n += 1;
+    }
+    top[n] = .{ .key = "decide", .value = .{ .object = decide_entries[0..decide_count] } };
+    n += 1;
+    top[n] = .{ .key = "runs", .value = .{ .unsigned = scenario.runs } };
+    n += 1;
+    top[n] = .{ .key = "schema", .value = .{ .string = schema_version } };
+    n += 1;
     top[n] = .{ .key = "vm", .value = .{ .object = &vm_entries } };
     n += 1;
-    const workload_entries = [_]json.Entry{
-        .{ .key = "argv", .value = .{ .array = argv_values[0..scenario.argv.len] } },
-        .{ .key = "seconds", .value = .{ .unsigned = scenario.seconds } },
-    };
     top[n] = .{ .key = "workload", .value = .{ .object = &workload_entries } };
     n += 1;
     try json.write(w, .{ .object = top[0..n] });
     try w.writeByte('\n');
 }
 
-test "fixture parses and canonical bytes round-trip" {
-    const fixture = try std.Io.Dir.cwd().readFileAlloc(
-        std.testing.io,
-        "fixtures/lab/sched-tunable.scenario.json",
-        std.testing.allocator,
-        .limited(max_scenario_bytes),
-    );
-    defer std.testing.allocator.free(fixture);
+const testing = std.testing;
+
+fn readFixture(allocator: std.mem.Allocator, path: []const u8) ![]u8 {
+    return std.Io.Dir.cwd().readFileAlloc(testing.io, path, allocator, .limited(max_scenario_bytes));
+}
+
+test "smoke fixture parses and canonical bytes round-trip" {
+    const fixture = try readFixture(testing.allocator, "fixtures/ab/smoke.scenario.json");
+    defer testing.allocator.free(fixture);
     var diag: Diag = .{};
-    var scenario = try parse(std.testing.allocator, fixture, &diag);
+    var scenario = try parse(testing.allocator, fixture, &diag);
     defer scenario.deinit();
-    try std.testing.expectEqualStrings("alpine", scenario.image);
-    try std.testing.expectEqual(@as(u32, 4), scenario.cpus);
-    try std.testing.expectEqual(@as(u32, 4096), scenario.memory_mib);
-    try std.testing.expectEqual(@as(usize, 1), scenario.mutations.len);
-    try std.testing.expectEqualStrings("kernel.sched_rr_timeslice_ms", scenario.mutations[0].key);
-    try std.testing.expectEqualStrings("200", scenario.mutations[0].value);
+    try testing.expectEqual(@as(u32, 5), scenario.runs);
+    try testing.expectEqualStrings("alpine", scenario.image);
+    try testing.expectEqual(@as(u32, 1), scenario.baseline.mutations.len);
+    try testing.expectEqual(@as(u32, 2), scenario.candidate.mutations.len);
+    try testing.expectEqual(@as(u32, 4), scenario.workload.threads);
+    try testing.expectEqual(@as(u32, 1000), scenario.workload.period_us);
+    try testing.expectEqual(@as(u32, 5), scenario.workload.seconds);
+    try testing.expectEqual(@as(u32, 1), scenario.workload.warmup_seconds);
+    try testing.expect(scenario.capture == null);
+    try testing.expectEqual(@as(?f64, 0.95), scenario.decide.throughput_min_ratio);
     var buffer: [max_scenario_bytes + 128]u8 = undefined;
     var w = Writer.fixed(&buffer);
     try writeCanonical(&w, scenario);
-    try std.testing.expectEqualStrings(fixture, w.buffered());
+    try testing.expectEqualStrings(fixture, w.buffered());
 }
 
-test "unknown fields and unknown nested fields are rejected" {
+test "unknown fields are refused" {
     var diag: Diag = .{};
-    const cases = [_][]const u8{
-        \\{"capture":{"tracepoints":["sched/sched_switch"]},"extra":1,"mutations":[{"id":"m1","key":"vm.swappiness","kind":"sysctl","value":"1"}],"schema":"xsprof/lab-scenario/v1","vm":{"cpus":1,"image":"alpine","memory_mib":128},"workload":{"argv":[],"seconds":1}}
-        ,
-        \\{"capture":{"tracepoints":["sched/sched_switch"]},"mutations":[{"id":"m1","key":"vm.swappiness","kind":"sysctl","value":"1"}],"schema":"xsprof/lab-scenario/v1","vm":{"cpus":1,"image":"alpine","memory_mib":128,"gpu":true},"workload":{"argv":[],"seconds":1}}
-        ,
-    };
-    for (cases) |text| {
-        try std.testing.expectError(error.InvalidScenario, parse(std.testing.allocator, text, &diag));
-        try std.testing.expect(std.mem.indexOf(u8, diag.message(), "unknown field") != null);
-    }
+    const text = "{\"baseline\":{\"kernel_lib\":\"a\"},\"candidate\":{\"kernel_lib\":\"b\"},\"decide\":{\"missed_deadline_max\":0,\"wakeup_p99_max_regression_pct\":5},\"extra\":1,\"runs\":3,\"schema\":\"xsprof/ab-scenario/v1\",\"vm\":{\"cpus\":2,\"image\":\"alpine\",\"memory_mib\":1024},\"workload\":{\"period_us\":1000,\"seconds\":2,\"threads\":2,\"warmup_seconds\":0}}";
+    try testing.expectError(error.InvalidScenario, parse(testing.allocator, text, &diag));
+    try testing.expect(std.mem.indexOf(u8, diag.message(), "unknown field") != null);
 }
 
 test "bounds and the sysctl allowlist are enforced" {
     var diag: Diag = .{};
-    const oversized = "{\"capture\":{\"tracepoints\":[\"sched/sched_switch\"]},\"mutations\":[{\"id\":\"m1\",\"key\":\"vm.swappiness\",\"kind\":\"sysctl\",\"value\":\"1\"}],\"schema\":\"xsprof/lab-scenario/v1\",\"vm\":{\"cpus\":1000,\"image\":\"alpine\",\"memory_mib\":4096},\"workload\":{\"argv\":[],\"seconds\":1}}";
-    try std.testing.expectError(error.InvalidScenario, parse(std.testing.allocator, oversized, &diag));
-    try std.testing.expect(std.mem.indexOf(u8, diag.message(), "vm.cpus") != null);
+    const base = "{{\"baseline\":{s},\"candidate\":{{\"kernel_lib\":\"b\"}},\"decide\":{{\"missed_deadline_max\":0,\"wakeup_p99_max_regression_pct\":5}},\"runs\":{d},\"schema\":\"xsprof/ab-scenario/v1\",\"vm\":{{\"cpus\":2,\"image\":\"alpine\",\"memory_mib\":1024}},\"workload\":{{\"period_us\":1000,\"seconds\":2,\"threads\":2,\"warmup_seconds\":0}}}}";
+    const bad_key = try std.fmt.allocPrint(testing.allocator, base, .{
+        "{\"kernel_lib\":\"a\",\"mutations\":[{\"id\":\"m1\",\"key\":\"net.ipv4.ip_forward\",\"kind\":\"sysctl\",\"value\":\"1\"}]}",
+        @as(u32, 3),
+    });
+    defer testing.allocator.free(bad_key);
+    try testing.expectError(error.InvalidScenario, parse(testing.allocator, bad_key, &diag));
+    try testing.expect(std.mem.indexOf(u8, diag.message(), "allowlist") != null);
 
-    const not_allowed = "{\"capture\":{\"tracepoints\":[\"sched/sched_switch\"]},\"mutations\":[{\"id\":\"m1\",\"key\":\"net.ipv4.ip_forward\",\"kind\":\"sysctl\",\"value\":\"1\"}],\"schema\":\"xsprof/lab-scenario/v1\",\"vm\":{\"cpus\":1,\"image\":\"alpine\",\"memory_mib\":128},\"workload\":{\"argv\":[],\"seconds\":1}}";
-    try std.testing.expectError(error.InvalidScenario, parse(std.testing.allocator, not_allowed, &diag));
-    try std.testing.expect(std.mem.indexOf(u8, diag.message(), "allowlist") != null);
+    const bad_runs = try std.fmt.allocPrint(testing.allocator, base, .{ "{\"kernel_lib\":\"a\"}", @as(u32, 21) });
+    defer testing.allocator.free(bad_runs);
+    try testing.expectError(error.InvalidScenario, parse(testing.allocator, bad_runs, &diag));
+    try testing.expect(std.mem.indexOf(u8, diag.message(), "runs") != null);
 
-    const bad_value = "{\"capture\":{\"tracepoints\":[\"sched/sched_switch\"]},\"mutations\":[{\"id\":\"m1\",\"key\":\"vm.swappiness\",\"kind\":\"sysctl\",\"value\":\"high\"}],\"schema\":\"xsprof/lab-scenario/v1\",\"vm\":{\"cpus\":1,\"image\":\"alpine\",\"memory_mib\":128},\"workload\":{\"argv\":[],\"seconds\":1}}";
-    try std.testing.expectError(error.InvalidScenario, parse(std.testing.allocator, bad_value, &diag));
-    try std.testing.expect(std.mem.indexOf(u8, diag.message(), "decimal") != null);
+    const bad_kind = try std.fmt.allocPrint(testing.allocator, base, .{
+        "{\"kernel_lib\":\"a\",\"mutations\":[{\"id\":\"m1\",\"key\":\"vm.swappiness\",\"kind\":\"bpf\",\"value\":\"1\"}]}",
+        @as(u32, 3),
+    });
+    defer testing.allocator.free(bad_kind);
+    try testing.expectError(error.InvalidScenario, parse(testing.allocator, bad_kind, &diag));
+    try testing.expect(std.mem.indexOf(u8, diag.message(), "sysctl") != null);
 }
 
-test "oversized scenario and unsupported tracepoints are rejected" {
+test "workload, capture, and decision bounds are enforced" {
     var diag: Diag = .{};
-    const too_big = try std.testing.allocator.alloc(u8, max_scenario_bytes + 1);
-    defer std.testing.allocator.free(too_big);
-    @memset(too_big, ' ');
-    try std.testing.expectError(error.InvalidScenario, parse(std.testing.allocator, too_big, &diag));
-    try std.testing.expect(std.mem.indexOf(u8, diag.message(), "65536") != null);
+    const template = "{{\"baseline\":{{\"kernel_lib\":\"a\"}},\"candidate\":{{\"kernel_lib\":\"b\"}},\"capture\":{s},\"decide\":{{\"missed_deadline_max\":0,\"wakeup_p99_max_regression_pct\":5}},\"runs\":3,\"schema\":\"xsprof/ab-scenario/v1\",\"vm\":{{\"cpus\":2,\"image\":\"alpine\",\"memory_mib\":1024}},\"workload\":{{\"period_us\":{d},\"seconds\":2,\"threads\":2,\"warmup_seconds\":{d}}}}}";
+    const bad_warmup = try std.fmt.allocPrint(testing.allocator, template, .{ "null", @as(u32, 1000), @as(u32, 2) });
+    defer testing.allocator.free(bad_warmup);
+    try testing.expectError(error.InvalidScenario, parse(testing.allocator, bad_warmup, &diag));
+    try testing.expect(std.mem.indexOf(u8, diag.message(), "warmup_seconds") != null);
 
-    const bad_tp = "{\"capture\":{\"tracepoints\":[\"tcp/tcp_connect\"]},\"mutations\":[{\"id\":\"m1\",\"key\":\"vm.swappiness\",\"kind\":\"sysctl\",\"value\":\"1\"}],\"schema\":\"xsprof/lab-scenario/v1\",\"vm\":{\"cpus\":1,\"image\":\"alpine\",\"memory_mib\":128},\"workload\":{\"argv\":[],\"seconds\":1}}";
-    try std.testing.expectError(error.InvalidScenario, parse(std.testing.allocator, bad_tp, &diag));
-    try std.testing.expect(std.mem.indexOf(u8, diag.message(), "tracepoint") != null);
+    const bad_capture = try std.fmt.allocPrint(testing.allocator, template, .{ "{\"tracepoints\":[\"sched/sched_wakeup\"]}", @as(u32, 1000), @as(u32, 0) });
+    defer testing.allocator.free(bad_capture);
+    try testing.expectError(error.InvalidScenario, parse(testing.allocator, bad_capture, &diag));
+    try testing.expect(std.mem.indexOf(u8, diag.message(), "sched_switch") != null);
+
+    const bad_period = try std.fmt.allocPrint(testing.allocator, template, .{ "null", @as(u32, 99), @as(u32, 0) });
+    defer testing.allocator.free(bad_period);
+    try testing.expectError(error.InvalidScenario, parse(testing.allocator, bad_period, &diag));
+    try testing.expect(std.mem.indexOf(u8, diag.message(), "period_us") != null);
 }
 
-test "assert max canonicalizes sorted and typed" {
-    const text = "{\"assert\":{\"max\":{\"offcpu.p95_us\":5000,\"cpu.usage\":90}},\"capture\":{\"tracepoints\":[\"sched/sched_switch\"]},\"mutations\":[{\"id\":\"m1\",\"key\":\"vm.swappiness\",\"kind\":\"sysctl\",\"value\":\"1\"}],\"schema\":\"xsprof/lab-scenario/v1\",\"vm\":{\"cpus\":1,\"image\":\"alpine\",\"memory_mib\":128},\"workload\":{\"argv\":[],\"seconds\":1}}";
+test "duplicate mutation ids and keys are refused" {
     var diag: Diag = .{};
-    var scenario = try parse(std.testing.allocator, text, &diag);
-    defer scenario.deinit();
-    var buffer: [2048]u8 = undefined;
-    var w = Writer.fixed(&buffer);
-    try writeCanonical(&w, scenario);
-    try std.testing.expect(std.mem.startsWith(u8, w.buffered(), "{\"assert\":{\"max\":{\"cpu.usage\":90,\"offcpu.p95_us\":5000}},"));
+    const text = "{\"baseline\":{\"kernel_lib\":\"a\",\"mutations\":[{\"id\":\"m1\",\"key\":\"vm.swappiness\",\"kind\":\"sysctl\",\"value\":\"1\"},{\"id\":\"m1\",\"key\":\"vm.overcommit_memory\",\"kind\":\"sysctl\",\"value\":\"1\"}]},\"candidate\":{\"kernel_lib\":\"b\"},\"decide\":{\"missed_deadline_max\":0,\"wakeup_p99_max_regression_pct\":5},\"runs\":3,\"schema\":\"xsprof/ab-scenario/v1\",\"vm\":{\"cpus\":2,\"image\":\"alpine\",\"memory_mib\":1024},\"workload\":{\"period_us\":1000,\"seconds\":2,\"threads\":2,\"warmup_seconds\":0}}";
+    try testing.expectError(error.InvalidScenario, parse(testing.allocator, text, &diag));
+    try testing.expect(std.mem.indexOf(u8, diag.message(), "duplicate mutation id") != null);
 }
 
-test "bpf fixture parses and canonical bytes round-trip" {
-    const fixture = try std.Io.Dir.cwd().readFileAlloc(
-        std.testing.io,
-        "fixtures/lab/bpf-sched.scenario.json",
-        std.testing.allocator,
-        .limited(max_scenario_bytes),
-    );
-    defer std.testing.allocator.free(fixture);
+test "oversized scenario is refused" {
     var diag: Diag = .{};
-    var scenario = try parse(std.testing.allocator, fixture, &diag);
-    defer scenario.deinit();
-    try std.testing.expectEqual(@as(usize, 2), scenario.bpf.len);
-    try std.testing.expectEqualStrings("p1", scenario.bpf[0].id);
-    try std.testing.expectEqualStrings("tracepoint:sched:sched_switch { @[comm] = count(); }\n", scenario.bpf[0].program);
-    try std.testing.expectEqualStrings("p2", scenario.bpf[1].id);
-    try std.testing.expectEqualStrings("kprobe:try_to_wake_up { @[comm] = count(); }\n", scenario.bpf[1].program);
-    try std.testing.expectEqual(@as(usize, 1), scenario.mutations.len);
-    var buffer: [max_scenario_bytes + 128]u8 = undefined;
-    var w = Writer.fixed(&buffer);
-    try writeCanonical(&w, scenario);
-    try std.testing.expectEqualStrings(fixture, w.buffered());
-}
-
-test "bpf section bounds, ids, and fields are rejected" {
-    var diag: Diag = .{};
-    const template = "{{\"bpf\":[{s}],\"capture\":{{\"tracepoints\":[\"sched/sched_switch\"]}},\"mutations\":[{{\"id\":\"m1\",\"key\":\"vm.swappiness\",\"kind\":\"sysctl\",\"value\":\"1\"}}],\"schema\":\"xsprof/lab-scenario/v1\",\"vm\":{{\"cpus\":1,\"image\":\"alpine\",\"memory_mib\":128}},\"workload\":{{\"argv\":[],\"seconds\":1}}}}";
-
-    const duplicate = try std.fmt.allocPrint(std.testing.allocator, template, .{
-        "{\"id\":\"p1\",\"program\":\"BEGIN {}\"},{\"id\":\"p1\",\"program\":\"END {}\"}",
-    });
-    defer std.testing.allocator.free(duplicate);
-    try std.testing.expectError(error.InvalidScenario, parse(std.testing.allocator, duplicate, &diag));
-    try std.testing.expect(std.mem.indexOf(u8, diag.message(), "duplicate bpf id") != null);
-
-    const empty = try std.fmt.allocPrint(std.testing.allocator, template, .{""});
-    defer std.testing.allocator.free(empty);
-    try std.testing.expectError(error.InvalidScenario, parse(std.testing.allocator, empty, &diag));
-    try std.testing.expect(std.mem.indexOf(u8, diag.message(), "bpf has 0 entries") != null);
-
-    const empty_program = try std.fmt.allocPrint(std.testing.allocator, template, .{
-        "{\"id\":\"p1\",\"program\":\"\"}",
-    });
-    defer std.testing.allocator.free(empty_program);
-    try std.testing.expectError(error.InvalidScenario, parse(std.testing.allocator, empty_program, &diag));
-    try std.testing.expect(std.mem.indexOf(u8, diag.message(), "program is 0 bytes") != null);
-
-    const extra_field = try std.fmt.allocPrint(std.testing.allocator, template, .{
-        "{\"id\":\"p1\",\"program\":\"BEGIN {}\",\"attach\":\"x\"}",
-    });
-    defer std.testing.allocator.free(extra_field);
-    try std.testing.expectError(error.InvalidScenario, parse(std.testing.allocator, extra_field, &diag));
-    try std.testing.expect(std.mem.indexOf(u8, diag.message(), "unknown field \"attach\"") != null);
-
-    const bad_id = try std.fmt.allocPrint(std.testing.allocator, template, .{
-        "{\"id\":\"../p1\",\"program\":\"BEGIN {}\"}",
-    });
-    defer std.testing.allocator.free(bad_id);
-    try std.testing.expectError(error.InvalidScenario, parse(std.testing.allocator, bad_id, &diag));
-    try std.testing.expect(std.mem.indexOf(u8, diag.message(), "identifier") != null);
-
-    const nul = try std.fmt.allocPrint(std.testing.allocator, template, .{
-        "{\"id\":\"p1\",\"program\":\"BEGIN {\\u0000}\"}",
-    });
-    defer std.testing.allocator.free(nul);
-    try std.testing.expectError(error.InvalidScenario, parse(std.testing.allocator, nul, &diag));
-    try std.testing.expect(std.mem.indexOf(u8, diag.message(), "NUL") != null);
-}
-
-test "bpf program count and size caps are enforced" {
-    var diag: Diag = .{};
-    const template = "{{\"bpf\":[{s}],\"capture\":{{\"tracepoints\":[\"sched/sched_switch\"]}},\"mutations\":[{{\"id\":\"m1\",\"key\":\"vm.swappiness\",\"kind\":\"sysctl\",\"value\":\"1\"}}],\"schema\":\"xsprof/lab-scenario/v1\",\"vm\":{{\"cpus\":1,\"image\":\"alpine\",\"memory_mib\":128}},\"workload\":{{\"argv\":[],\"seconds\":1}}}}";
-
-    var many = std.ArrayList(u8).empty;
-    defer many.deinit(std.testing.allocator);
-    for (0..max_bpf_programs + 1) |index| {
-        if (index != 0) try many.append(std.testing.allocator, ',');
-        var entry: [64]u8 = undefined;
-        try many.appendSlice(std.testing.allocator, try std.fmt.bufPrint(&entry, "{{\"id\":\"p{d}\",\"program\":\"BEGIN {{}}\"}}", .{index}));
-    }
-    const nine = try std.fmt.allocPrint(std.testing.allocator, template, .{many.items});
-    defer std.testing.allocator.free(nine);
-    try std.testing.expectError(error.InvalidScenario, parse(std.testing.allocator, nine, &diag));
-    try std.testing.expect(std.mem.indexOf(u8, diag.message(), "bpf has 9 entries") != null);
-
-    const oversized_program = try std.testing.allocator.alloc(u8, max_bpf_program_bytes + 1);
-    defer std.testing.allocator.free(oversized_program);
-    @memset(oversized_program, 'a');
-    const oversized_entry = try std.fmt.allocPrint(std.testing.allocator, "{{\"id\":\"p1\",\"program\":\"{s}\"}}", .{oversized_program});
-    defer std.testing.allocator.free(oversized_entry);
-    const oversized = try std.fmt.allocPrint(std.testing.allocator, template, .{oversized_entry});
-    defer std.testing.allocator.free(oversized);
-    try std.testing.expectError(error.InvalidScenario, parse(std.testing.allocator, oversized, &diag));
-    try std.testing.expect(std.mem.indexOf(u8, diag.message(), "8193 bytes") != null);
+    const big = try testing.allocator.alloc(u8, max_scenario_bytes + 1);
+    defer testing.allocator.free(big);
+    @memset(big, ' ');
+    try testing.expectError(error.InvalidScenario, parse(testing.allocator, big, &diag));
+    try testing.expect(std.mem.indexOf(u8, diag.message(), "65536") != null);
 }

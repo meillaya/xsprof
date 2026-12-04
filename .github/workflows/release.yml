@@ -1,17 +1,15 @@
 name: release
 
-# Linux-only, fail-closed release lane.
+# Tag-first, Linux x86_64 only, fail closed.
 #
-# * Publishing happens only for a pushed `vX.Y.Z` tag. Preflight refuses the run
-#   unless the tag equals build.zig.zon, the runtime version, the CHANGELOG top
-#   heading, and the README version, and unless the full `check-ci` gate passes.
-# * `workflow_dispatch` is a dry run by construction: it builds and smoke-tests
-#   the packages but can never run the publish job (see its `if:`), so it cannot
-#   create a GitHub release. The input is informational only.
-# * There is no macOS job, no code-signing keys or release credentials, no
-#   package-manager tap publication, and no token-bearing clone URL: artifacts
-#   are Linux tarballs, Debian packages, and AppImages, published with
-#   SHA256SUMS plus a Sigstore build-provenance attestation.
+# * Publishing happens only for a pushed `vX.Y.Z` tag. Preflight refuses the
+#   run unless the tag equals build.zig.zon, `qa/version_sync.sh` passes, and
+#   the full `check-ci` gate is green.
+# * `workflow_dispatch` is a dry run by construction: it builds and verifies
+#   the tarball but can never run the publish job (see its `if:`), so it cannot
+#   create a GitHub release.
+# * Artifacts are one tarball, its `.sha256`, and the aggregate `SHA256SUMS`.
+#   There is no Debian, AppImage, attestation, macOS, or package-manager lane.
 
 on:
   push:
@@ -19,7 +17,7 @@ on:
   workflow_dispatch:
     inputs:
       dry_run:
-        description: "Dispatch runs are always dry runs (build + smoke, never publish)"
+        description: "Dispatch runs are always dry runs (build + gate, never publish)"
         type: boolean
         default: true
 
@@ -36,9 +34,9 @@ env:
 
 jobs:
   preflight:
-    name: preflight (version lockstep + full CI)
+    name: preflight (version lockstep + check-ci)
     runs-on: ubuntu-24.04
-    timeout-minutes: 45
+    timeout-minutes: 30
     outputs:
       version: ${{ steps.resolve.outputs.version }}
       dry_run: ${{ steps.resolve.outputs.dry_run }}
@@ -51,7 +49,7 @@ jobs:
           REF_NAME: ${{ github.ref_name }}
         run: |
           set -eu
-          zon=$(sed -n 's/.*\.version = "\(.*\)".*/\1/p' build.zig.zon | head -1)
+          zon=$(sed -n 's/^[[:space:]]*\.version = "\([^"]*\)",$/\1/p' build.zig.zon | head -n 1)
           case "$zon" in
             "" | *[!A-Za-z0-9._+-]*)
               echo "::error::build.zig.zon has an invalid version '$zon'"
@@ -78,11 +76,6 @@ jobs:
             echo "version=$zon"
             echo "dry_run=$dry_run"
           } >> "$GITHUB_OUTPUT"
-      - name: Install display/media tools
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
-            ffmpeg xvfb imagemagick libgl1-mesa-dri libglx-mesa0 mesa-utils python3
       - name: Cache pinned Zig toolchain
         uses: actions/cache@v4
         with:
@@ -92,44 +85,19 @@ jobs:
         uses: actions/cache@v4
         with:
           path: .zig-cache
-          key: zig-cache-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('build.zig', 'build.zig.zon', 'lib/xsui/build.zig.zon') }}
+          key: zig-cache-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('build.zig', 'build.zig.zon') }}
           restore-keys: |
             zig-cache-${{ runner.os }}-${{ runner.arch }}-
       - name: Bootstrap Zig 0.17.0
         run: sh tools/bootstrap.sh
-      - name: Full CI gate (no silent SKIPs)
-        env:
-          XSPROF_REQUIRE_TOOLS: "1"
-        run: ./tools/zig build check-ci --summary all 2>&1 | tee gate-check-ci.log
-      - uses: actions/upload-artifact@v4
-        with:
-          name: gate-evidence
-          path: gate-check-ci.log
-          if-no-files-found: error
+      - name: Product gate
+        run: ./tools/zig build check-ci --summary all
 
-  linux:
-    name: linux ${{ matrix.arch }}
+  linux-x86_64:
+    name: build linux-x86_64
     needs: preflight
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - arch: x86_64
-            runner: ubuntu-24.04
-            target: x86_64-linux-gnu
-            deb_arch: amd64
-          - arch: aarch64
-            runner: ubuntu-24.04-arm
-            target: aarch64-linux-gnu
-            deb_arch: arm64
-    runs-on: ${{ matrix.runner }}
-    timeout-minutes: 45
-    # Fail closed: the packaging and layout steps run qa/appimage_smoke.sh and
-    # qa/package_layout.sh, which both call qa/cpu_portability.sh. Without this
-    # a missing readelf/objdump would downgrade the CPU-portability gate to a
-    # silent SKIP, which is exactly how the v0.6.0 AppImage escaped the lane.
-    env:
-      XSPROF_REQUIRE_TOOLS: "1"
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
       - name: Cache pinned Zig toolchain
@@ -141,117 +109,62 @@ jobs:
         uses: actions/cache@v4
         with:
           path: .zig-cache
-          key: zig-cache-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('build.zig', 'build.zig.zon', 'lib/xsui/build.zig.zon') }}
+          key: zig-cache-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('build.zig', 'build.zig.zon') }}
           restore-keys: |
             zig-cache-${{ runner.os }}-${{ runner.arch }}-
-      - name: Cache pinned appimagetool
-        uses: actions/cache@v4
-        with:
-          path: .tools/downloads/appimagetool-*
-          key: ${{ runner.os }}-${{ runner.arch }}-appimagetool-1.9.1
       - name: Bootstrap Zig 0.17.0
         run: sh tools/bootstrap.sh
-      - name: Package tarball, Debian package, and AppImage
+      - name: Build product binaries
+        run: ./tools/zig build
+      - name: Package release tarball
         env:
           VERSION: ${{ needs.preflight.outputs.version }}
-          XSPROF_TARGET: ${{ matrix.target }}
-          XSPROF_OS: linux
-          XSPROF_ARCH: ${{ matrix.arch }}
-          XSPROF_DEB_ARCH: ${{ matrix.deb_arch }}
-          XSPROF_APPIMAGE_ARCH: ${{ matrix.arch }}
+        run: sh tools/package.sh --version "$VERSION" --arch x86_64
+      - name: Verify release checksums
         run: |
           set -eu
-          sh tools/package.sh
-          sh tools/package_deb.sh
-          sh tools/package_appimage.sh
-          sh qa/appimage_smoke.sh \
-            --appimage "dist/Xsprof-${VERSION}-${{ matrix.arch }}.AppImage" \
-            --version "$VERSION"
-      - name: Smoke package layouts
-        env:
-          VERSION: ${{ needs.preflight.outputs.version }}
-        run: |
-          set -eu
-          sh qa/package_layout.sh \
-            --tarball "dist/xsprof-${VERSION}-linux-${{ matrix.arch }}.tar.gz" \
-            --deb "dist/xsprof_${VERSION}-1_${{ matrix.deb_arch }}.deb" \
-            --appimage "dist/Xsprof-${VERSION}-${{ matrix.arch }}.AppImage"
+          cd dist
+          sha256sum -c SHA256SUMS
+          cat SHA256SUMS
       - uses: actions/upload-artifact@v4
         with:
-          name: linux-${{ matrix.arch }}
+          name: linux-x86_64
           path: |
-            dist/*.tar.gz
+            dist/xsprof-*.tar.gz
             dist/*.tar.gz.sha256
-            dist/*.deb
-            dist/*.deb.sha256
-            dist/*.AppImage
-            dist/*.AppImage.sha256
+            dist/SHA256SUMS
           if-no-files-found: error
 
   publish:
-    name: publish
-    needs: [preflight, linux]
-    # Double fail-closed: only a tag push with a real (non-dry) preflight can
-    # publish, and workflow_dispatch can never satisfy this condition.
+    name: publish GitHub release
+    needs: [preflight, linux-x86_64]
+    # Double fail-closed: only a tag push with a non-dry preflight can publish.
     if: >-
       needs.preflight.outputs.dry_run == 'false' &&
       github.event_name == 'push' &&
       startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-24.04
-    timeout-minutes: 15
+    timeout-minutes: 10
     permissions:
       contents: write
-      id-token: write
-      attestations: write
     steps:
-      - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
         with:
           path: dist
           merge-multiple: true
-      - uses: actions/download-artifact@v4
-        with:
-          name: gate-evidence
-          path: dist
-      - name: Verify per-artifact checksums
+      - name: Verify release checksums
         run: |
           set -eu
           cd dist
-          found=0
-          for file in *.sha256; do
-            [ -f "$file" ] || continue
-            sha256sum -c "$file"
-            found=1
-          done
-          [ "$found" = 1 ] || { echo "::error::no per-artifact checksums found"; exit 1; }
-      - name: Build aggregate SHA256SUMS
-        run: |
-          set -eu
-          cd dist
-          : > SHA256SUMS
-          for file in *.tar.gz *.deb *.AppImage; do
-            [ -f "$file" ] || continue
-            sha256sum "$file" >> SHA256SUMS
-          done
-          [ -s SHA256SUMS ] || { echo "::error::no release artifacts found"; exit 1; }
-          cat SHA256SUMS
-      - name: Attest build provenance
-        uses: actions/attest-build-provenance@v2
-        with:
-          subject-path: |
-            dist/*.tar.gz
-            dist/*.deb
-            dist/*.AppImage
-            dist/SHA256SUMS
-      - name: Publish GitHub release
+          sha256sum -c SHA256SUMS
+      - name: Publish release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           VERSION: ${{ needs.preflight.outputs.version }}
         run: |
           set -eu
           cd dist
-          files=(*.tar.gz *.deb *.AppImage *.sha256 SHA256SUMS gate-check-ci.log)
           gh release create "v${VERSION}" --verify-tag \
             --title "xsprof ${VERSION}" \
-            --notes "Linux x86_64/aarch64 tarballs, Debian packages, and AppImages. The SHA256SUMS file lists every artifact; build provenance is attested with Sigstore (verify with: gh attestation verify <file> -R ${GITHUB_REPOSITORY}); gate-check-ci.log is the output of the release-blocking check-ci run that preceded these artifacts." \
-            "${files[@]}"
+            --notes "Reproducible two-arm A/B lab for Linux scheduling changes. The tarball contains xsprof, xsprof-guest, xsprof-workload, README.md, and LICENSE. SHA256SUMS covers the release assets. Running the lab needs Linux with /dev/kvm and smolvm 1.38.x." \
+            xsprof-*.tar.gz xsprof-*.tar.gz.sha256 SHA256SUMS
