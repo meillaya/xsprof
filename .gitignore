@@ -38,3 +38,6 @@ __pycache__/
 # Local Nix evaluation caches (sandbox-friendly)
 .nix-cache/
 .nix-tmp/
+
+# Lab kernel build output (lab/kernel/build.sh): kernel source, venv, libs
+/lab/kernel/build/

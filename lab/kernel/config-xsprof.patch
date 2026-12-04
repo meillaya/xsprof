@@ -1,0 +1,26 @@
+diff --git a/config-libkrunfw_x86_64 b/config-libkrunfw_x86_64
+--- a/config-libkrunfw_x86_64
++++ b/config-libkrunfw_x86_64
+@@ -2411,3 +2411,21 @@ CONFIG_NETFILTER_XT_MATCH_LIMIT=y
+ CONFIG_NETFILTER_XT_TARGET_NFLOG=y
+ CONFIG_NETFILTER_NETLINK_LOG=y
+ CONFIG_NF_CT_NETLINK=y
++
++# xsprof lab: ftrace, tracefs, kprobes, and the BPF tracing hooks.
++# BTF stays off: the first release uses bpftrace tracepoints, not CO-RE.
++CONFIG_FTRACE=y
++CONFIG_FUNCTION_TRACER=y
++CONFIG_DYNAMIC_FTRACE=y
++CONFIG_TRACEPOINTS=y
++CONFIG_EVENT_TRACING=y
++CONFIG_DEBUG_FS=y
++CONFIG_KPROBES=y
++CONFIG_KPROBE_EVENTS=y
++CONFIG_UPROBES=y
++CONFIG_UPROBE_EVENTS=y
++CONFIG_KRETPROBES=y
++CONFIG_FTRACE_SYSCALLS=y
++CONFIG_BPF_EVENTS=y
++CONFIG_BPF_LSM=y
++CONFIG_BPF_JIT=y
++CONFIG_STACKTRACE=y
