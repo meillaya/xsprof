@@ -15,8 +15,7 @@
   <a href="#decision">Decision</a> ·
   <a href="#benchmarks">Benchmarks</a> ·
   <a href="#limitations">Limitations</a> ·
-  <a href="https://github.com/meillaya/xsprof/releases/tag/v2.0.0">Releases</a> ·
-  <a href="docs/guides/lab.md">Guide</a>
+  <a href="https://github.com/meillaya/xsprof/releases/tag/v2.0.0">Releases</a>
 </p>
 
 <p align="center">
@@ -252,8 +251,7 @@ libraries, six create/start/exec/stop/delete cycles, evidence, refusals, and
 cleanup.
 
 Safety: the host is read-only; mutations are guest-only and recorded; guest
-files are read through a verified boundary. See `SECURITY.md` and
-`docs/safety/`.
+files are read through a verified boundary. See `SECURITY.md`.
 
 ## 1.0
 

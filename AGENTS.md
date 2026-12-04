@@ -7,7 +7,7 @@
 and a candidate microVM (different kernel libraries, optional per-arm sysctls),
 interleaves the runs, measures wake-to-run latency and missed deadlines from
 inside the guest, and writes canonical evidence plus a PASS / FAIL /
-INCONCLUSIVE decision. The design is `docs/architecture/lab-experiments.md`.
+INCONCLUSIVE decision. The code is the design until the product is proven.
 
 The host is read-only. The 1.0 profiler/viewer is archived on
 `archive/xsprof-1.0`; there is no viewer, host recorder, daemon, or incident
@@ -16,8 +16,7 @@ surface on `main`.
 ## Hard rules
 
 - **Zig 0.17.0 only.** Use `./tools/zig` (pins and bootstraps 0.17.0). Read
-  `docs/zig-0.17-api-usage.md`, then the pinned toolchain's stdlib before
-  guessing. No `@cImport`, no C shims.
+  the pinned toolchain's stdlib before guessing. No `@cImport`, no C shims.
 - **Host read-only.** The host CLI never changes scheduler/memory policy,
   writes `/proc` or `/sys`, or issues a BPF syscall. The only allowlisted
   affinity call is `sched_setaffinity` in the guest-only workload binary.
@@ -51,7 +50,7 @@ surface on `main`.
 ```sh
 ./tools/zig build              # CLI + static guest agent + static workload runner
 ./tools/zig build check        # fmt, lines, scripts, no-host-mutation, sizes, CLI smoke, tests
-./tools/zig build check-ci     # check + documentation links
+./tools/zig build check-ci     # check in the CI profile (no silent tool skips)
 ./tools/zig build test         # unit, schema, workload tests
 ./tools/zig build lab-smoke    # KVM-only two-arm host gate (never in CI)
 ./tools/zig build fmt-check
@@ -59,7 +58,6 @@ surface on `main`.
 ./tools/zig build script-syntax
 ./tools/zig build no-host-mutation
 ./tools/zig build repo-size
-./tools/zig build docs-links
 ./tools/zig build cli-smoke
 ./tools/zig build run -- ab --help
 ```
@@ -85,7 +83,7 @@ smolvm, and the two kernel builds.
 
 Product 2.0.0: the two-arm A/B lab is the only surface. Prefer a working,
 well-evidenced release over preserving legacy profiler surfaces. When code and
-docs disagree, fix the smaller error.
+README disagree, fix the smaller error.
 
-Re-run `./tools/zig build check` after any behavior change; `check-ci` before a
-release.
+No separate documentation until the pilot proves the product. Re-run
+`./tools/zig build check` after any behavior change; `check-ci` before a release.

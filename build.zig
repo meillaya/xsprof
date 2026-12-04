@@ -125,10 +125,6 @@ pub fn build(b: *std.Build) void {
     const repo_size_step = b.step("repo-size", "Enforce tracked-tree size budgets");
     repo_size_step.dependOn(&repo_size.step);
 
-    const docs_links = b.addSystemCommand(&.{ "sh", "qa/docs_links.sh" });
-    const docs_links_step = b.step("docs-links", "Check relative links in tracked markdown");
-    docs_links_step.dependOn(&docs_links.step);
-
     const version_sync = b.addSystemCommand(&.{ "sh", "qa/version_sync.sh" });
     const version_sync_step = b.step("version-sync", "Versions agree across manifest, runtime, changelog, and README");
     version_sync_step.dependOn(&version_sync.step);
@@ -152,7 +148,6 @@ pub fn build(b: *std.Build) void {
 
     const check_ci = b.step("check-ci", "Full CI gate: check plus documentation links");
     check_ci.dependOn(check);
-    check_ci.dependOn(&docs_links.step);
 
     // Host-only real gate: KVM, smolvm, both kernel builds. Never in CI.
     const lab_smoke = b.addSystemCommand(&.{ "sh", "qa/lab_smoke.sh" });

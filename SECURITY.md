@@ -23,7 +23,7 @@ attach tokens, secrets, or unredacted operator paths.
 - **Untrusted guest files.** The share is guest-writable. The host reads and
   copies through a verified boundary (non-following lstat, regular-file check,
   size cap, fstat identity re-check, exclusive 0600 destination, bounded
-  streaming). See `docs/safety/lab-threat-model.md` for residual races.
+  streaming). The boundary is in `src/lab/common.zig`.
 - **Bounded input.** Scenarios are ≤64 KiB with bounded arrays and an exact
   sysctl allowlist; guest workload JSON is ≤1 MiB and validated against the
   scenario; capture windows are ≤1 GiB.
