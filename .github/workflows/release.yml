@@ -164,7 +164,7 @@ jobs:
         run: |
           set -eu
           cd dist
-          gh release create "v${VERSION}" --verify-tag \
+          gh release create "v${VERSION}" \
             --title "xsprof ${VERSION}" \
             --notes "Reproducible two-arm A/B lab for Linux scheduling changes. The tarball contains xsprof, xsprof-guest, xsprof-workload, README.md, and LICENSE. SHA256SUMS covers the release assets. Running the lab needs Linux with /dev/kvm and smolvm 1.38.x." \
             xsprof-*.tar.gz xsprof-*.tar.gz.sha256 SHA256SUMS
