@@ -20,6 +20,24 @@ These are release-blocking, not aspirational.
    and settings directories and never changes host policy. External recorders
    are attach-only.
 
+## Lab mode
+
+The VM is the mutation boundary. The host stays read-only toward host policy.
+
+1. One host path is mounted into the guest: the run's `.lab/share`. No home,
+   secret, or state directory is mounted.
+2. Mutations are guest-only `kernel.sched_*` and `vm.*` sysctls from the
+   scenario allowlist, applied and restored inside the guest, with a
+   before/after/restored ledger.
+3. BPF is guest-only; the lab path issues no host BPF syscall.
+4. No guest evidence is accepted without the lab kernel marker (tracefs and
+   `sched_switch`); a stock kernel is REFUSE.
+5. Every refusal is fail-closed, and the VM is stopped and deleted on every
+   success and refusal path.
+
+The trust boundaries and the evidence limits are in the
+[lab threat model](./lab-threat-model.md).
+
 ## Privacy
 
 1. Never collect argv or environment.

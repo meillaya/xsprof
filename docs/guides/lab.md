@@ -137,5 +137,6 @@ not launch the workload yet, and `assert` is not evaluated. The viewer has no
 lab route until `ui-spec/v2`; evidence is read from the files and the existing
 reports.
 
-Details: [lab experiments](../architecture/lab-experiments.md), and the kernel
-recipe in `lab/kernel/README.md`.
+Details: [lab experiments](../architecture/lab-experiments.md), the
+[lab threat model](../safety/lab-threat-model.md), and the kernel recipe in
+`lab/kernel/README.md`.

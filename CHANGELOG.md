@@ -1,5 +1,54 @@
 # Changelog
 
+## 0.8.0 — 2026-12-04
+
+VM lab mode: a disposable Linux guest where declared mutations and eBPF are
+legal, with the same canonical evidence as record mode. Record mode is
+unchanged and still read-only, and the optional viewer is untouched.
+
+### Added
+
+- `xsprof lab run`: boots the pinned lab kernel under smolvm, applies
+  allowlisted `kernel.sched_*` and `vm.*` sysctls inside the guest, records a
+  bounded sched window, restores and verifies the values, and writes the
+  incident bundle plus `lab/scenario.json`, `lab/guest.json`, and
+  `lab/mutations.jsonl`.
+- `xsprof lab ab`: a branchable source records an unmutated baseline, smolvm
+  branches it into a CoW child, the child applies the scenario's mutations and
+  records the branch window; evidence adds `lab/branches.jsonl`, the branch
+  ledger, and a standard `xsprof/compare/v1` report.
+- Guest eBPF lane: a scenario declares up to eight bpftrace programs; the guest
+  installs bpftrace, attaches them beside the recorder, and files
+  `lab/bpf.jsonl` plus per-program `.bt`/`.txt`/`.err` evidence with hashes,
+  attach outcome, and exit status.
+- `xsprof/lab-scenario/v1` schema and fixtures, plus the pinned lab kernel
+  recipe in `lab/kernel/`: libkrunfw 5.5.0 on Linux 6.18.60 with ftrace,
+  tracefs, kprobes, and BPF events.
+- Lab mode quickstart in `docs/guides/lab.md`.
+- A lab threat model in `docs/safety/lab-threat-model.md`.
+- A portable no-KVM replay lane that runs an aarch64 `xsprof` in Debian under
+  unkernel and checks the canonical `why` report.
+
+### Changed
+
+- The hard rules now scope read-only to the host: lab mutations are guest-only
+  and recorded, BPF is guest-only, the lab never uses podman or docker, and the
+  lab kernel is pinned. A stock kernel boot is refused, never accepted as lab
+  evidence.
+- Every missing piece is an explicit refusal with a reason: no `/dev/kvm`, no
+  smolvm 1.38.x, no lab kernel library, no guest agent, a guest without
+  tracefs, a rejected branch, an unapplied or unrestored mutation, or a failed
+  bpftrace attach.
+
+### Verification
+
+- Lab smoke on the CachyOS host: 503,831 events for the mutation lane; 526,190
+  events with a `sched_switch` tracepoint and a `try_to_wake_up` kprobe
+  attached; 505,879 baseline and 505,153 branch events for A/B, with the
+  mutation applied and restored in the child only.
+- `./tools/zig build check` and `test` pass; both lab fixtures validate against
+  the schema; `qa/lab_smoke.sh` passes all three cases.
+
 ## 0.7.0 — 2026-11-13
 
 Adoption-oriented release: causal latency attribution, a noise-aware CI

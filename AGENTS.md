@@ -27,8 +27,9 @@ WASM, HTTP, or server surface.
 - **Read-only outside the VM.** Record mode never mutates scheduler or memory
   policy, writes `/proc` or `/sys`, or auto-applies an advisor recommendation;
   every serialized record keeps `host_mutation=false`. Lab mode mutates only
-  inside its VM, only through the scenario allowlist, and every lab record
-  carries `guest_mutation=true` with its mutation ids.
+  inside its VM, only through the scenario allowlist, and the guest mutations
+  are recorded in `lab/mutations.jsonl`. Event rows keep `host_mutation=false`;
+  the closed event schema has no guest flag.
 - **BPF is guest-only.** Host BPF loading stays refused. Inside the lab VM,
   bpftrace scripts and libbpf objects are allowed; program hashes and verifier
   output are evidence.

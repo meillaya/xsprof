@@ -1,13 +1,13 @@
 <p align="center">
   <picture><source media="(prefers-color-scheme: dark)" srcset="assets/logo.svg"><img src="assets/logo-light.svg" alt="xsprof logo" width="420"></picture>
   <br>
-  <b>A trust-first Linux scheduler flight recorder with an optional native viewer.</b>
+  <b>A trust-first Linux evidence tool: read-only recording, a VM lab, and an optional native viewer.</b>
 </p>
 
 <p align="center">
   <a href="https://github.com/meillaya/xsprof/actions/workflows/zig-ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/meillaya/xsprof/zig-ci.yml?style=flat-square&label=zig-ci" alt="zig-ci status"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-72d487?style=flat-square" alt="MIT license"></a>
-  <img src="https://img.shields.io/badge/version-0.7.0-58d7e8?style=flat-square" alt="version 0.7.0">
+  <img src="https://img.shields.io/badge/version-0.8.0-58d7e8?style=flat-square" alt="version 0.8.0">
 </p>
 
 <p align="center">
@@ -17,10 +17,11 @@
 
 `xsprof` records Linux scheduler and memory evidence read-only, keeps a bounded
 rolling window on disk, and hands you an offline evidence bundle after an
-incident. It never writes scheduler or memory policy, never opens a network
-socket, and every serialized record carries `host_mutation=false`. The native
-viewer is optional: the recorder, the CLI, and the evidence bundle are the
-product.
+incident. It never writes scheduler or memory policy on the host, never opens a
+network socket, and every serialized record carries `host_mutation=false`. Lab
+mode runs a disposable Linux VM where declared sysctls and eBPF are legal, and
+brings the same canonical evidence back. The native viewer is optional: the
+recorder, the CLI, the lab, and the evidence bundle are the product.
 
 ## 5-minute quickstart
 
@@ -73,6 +74,25 @@ Walk one incident end to end in
 workloads for a disposable VM live in
 [qa/studies](qa/studies/README.md).
 
+## Lab mode (VM)
+
+Record mode never mutates this host. Lab mode boots a Linux VM with the pinned
+tracing kernel, so declared sysctls and eBPF are legal inside the guest. No
+podman or docker; the VM is deleted after the run.
+
+```sh
+lab/kernel/build.sh                              # once: the tracing kernel
+xsprof lab run fixtures/lab/sched-tunable.scenario.json --out /tmp/lab
+xsprof lab run fixtures/lab/bpf-sched.scenario.json --out /tmp/bpf
+xsprof lab ab  fixtures/lab/ab-sched.scenario.json --out /tmp/ab
+```
+
+The run writes the normal incident bundle plus `lab/scenario.json`,
+`lab/guest.json`, and `lab/mutations.jsonl`; the eBPF lane adds `lab/bpf.jsonl`,
+and A/B adds `lab/branches.jsonl` and an `xsprof/compare/v1` report. Mutations
+are guest-only, allowlisted, and restored. Requires `/dev/kvm` and smolvm
+1.38.x; see [lab mode](docs/guides/lab.md).
+
 ## Viewer (optional)
 
 ```sh
@@ -110,8 +130,8 @@ NixOS recorder service (disabled by default; unprivileged user with only
 ```
 
 **Release artifacts:** Linux tarballs, Debian packages, and AppImages for
-x86_64 and aarch64 (`Xsprof-0.7.0-x86_64.AppImage`,
-`xsprof_0.7.0-1_amd64.deb`, `xsprof-0.7.0-linux-x86_64.tar.gz`), published with
+x86_64 and aarch64 (`Xsprof-0.8.0-x86_64.AppImage`,
+`xsprof_0.8.0-1_amd64.deb`, `xsprof-0.8.0-linux-x86_64.tar.gz`), published with
 `SHA256SUMS` and Sigstore build provenance. Releases are cut from tags only;
 verify with `sha256sum -c` and `gh attestation verify <file> -R meillaya/xsprof`.
 

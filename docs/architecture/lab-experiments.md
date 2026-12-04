@@ -16,8 +16,10 @@ mutations, full eBPF, and the same canonical evidence. The host stays read-only.
 | record | this host | forbidden | canonical event stream, incident bundle |
 | lab | a VM | declared, guest only | event stream plus mutation ledger and guest facts |
 
-A lab record keeps `host_mutation=false` and adds `guest_mutation=true` with the
-mutation ids it belongs to. There is no third mode and no implicit mutation.
+Event rows keep `host_mutation=false`; the event schema is closed and has no
+guest flag. The guest mutations live in `lab/mutations.jsonl`, one canonical row
+per change with before, after, and restored values. There is no third mode and
+no implicit mutation.
 
 ## Backends
 
@@ -116,16 +118,14 @@ the eBPF lane is a single-VM feature.
 
 ## Mutations
 
-Allowlisted only:
+M0 and M1 accept one kind, `sysctl`: an exact `kernel.sched_*` or `vm.*` key and
+a decimal value. cgroup v2 knobs, module load, and BPF attach/detach are
+planned for M3 and are not accepted yet.
 
-- `kernel.sched_*` and `vm.*` sysctls, by exact key and value;
-- cgroup v2 knobs on the workload's cgroup;
-- module load from the image, by module name;
-- BPF attach and detach by program id.
-
-Each entry records id, kind, target, before, after, command sha256, result, and
-rollback. The VM is snapshotted before the first mutation; a failed run restores
-the snapshot unless `keep_vm` is set.
+Each entry records id, key, kind, before, after, and restored. Restore is a
+direct sysctl write-back, checked in the guest and again on the host. The VM
+snapshot and `keep_vm` options are not implemented; A/B uses smolvm's branch
+checkpoint, not a per-mutation snapshot.
 
 ## eBPF
 
@@ -138,7 +138,7 @@ first release, with a dedicated scenario.
 
 The existing incident bundle plus:
 
-- `lab/guest.json`: kernel, cmdline, image digest, capabilities, tracefs proof;
+- `lab/guest.json`: kernel, image, perf_event_paranoid, tracefs proof, mutation result;
 - `lab/mutations.jsonl`: the ledger;
 - `lab/bpf/`: programs, verifier output, events;
 - `lab/scenario.json`: the canonical scenario that produced the run.
@@ -165,8 +165,8 @@ REFUSE, never a silent fallback.
   runs `why` and `metrics` on a fixture in Debian 13 aarch64 under unkernel,
   asserting canonical bytes against the expected report; this is the portable
   CI lane;
-- `no_host_mutation.sh` extends to record rows (`host_mutation=false`) and lab
-  rows (`guest_mutation=true`).
+- `no_host_mutation.sh` keeps record rows at `host_mutation=false`; lab
+  mutation evidence is the ledger, not an event field.
 
 ## Milestones
 
