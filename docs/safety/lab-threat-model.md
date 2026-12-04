@@ -116,7 +116,7 @@ The lab kernel is libkrunfw 5.5.0 on Linux 6.18.60 at commit
 that commit, applies the tracing config patch, and builds with the host
 compiler.
 
-The library is not tracked (budget 12 MiB total, 2 MiB per file; it is about
+The library is not tracked (budget 13 MiB total, 2 MiB per file; it is about
 25 MiB), so it ships as a release asset or is built locally. The host copies it
 into `.lab/lib`, creates `libkrunfw.so.5`, and sets `SMOLVM_LIB_DIR`; the probe
 checks the path, not the hash.
@@ -148,9 +148,11 @@ device, or choose the output directory. The BPF text is guest-root code, so a
 scenario is code.
 
 The lab mounts no host secrets because the guest is untrusted and the share is
-guest-writable. The host copies the window and BPF files out by path and
-follows symlinks, so a hostile guest can point one at a host file; the lab
-passes no no-follow option.
+guest-writable. The host collects guest files through a verified boundary:
+`lstat` with `follow_symlinks=false`, require a regular file within the byte
+cap, open it, and require the opened inode and size to match the `lstat`; the
+copy is exclusive and bounded (1 GiB window; 1 MiB/256 KiB BPF). A
+final-component symlink or non-regular file is refused, not read.
 
 ## Out of scope
 
@@ -189,3 +191,8 @@ and exits 1. A refused run writes no success record.
   library, smolvm, or the guest agent at run time. BPF attach evidence is
   liveness; the verifier record is in `.err` only when attach fails.
 - `workload.argv` is not launched and `assert` is not evaluated.
+- The guest-file boundary protects the final component. A guest can still
+  replace an intermediate directory in the share with a symlink, swap a regular
+  file for a FIFO between `lstat` and open (the open can block before the
+  `fstat` refuses), or rewrite the inode's bytes after `fstat`; the byte cap
+  and the hash of the copied bytes still hold.

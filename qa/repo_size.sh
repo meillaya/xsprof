@@ -6,7 +6,8 @@
 # the developer worktree, so ignored build output, caches, and a dirty checkout
 # cannot change the result:
 #
-#   * total tracked bytes <= 12 MiB (the post-diet target: evidence corpora and
+#   * total tracked bytes <= 13 MiB (the 12 MiB post-diet target plus the 1.0
+#     lab subsystem; still no evidence corpora, media, or vendor trees)
 #     vendored reference text must not live in git)
 #   * no tracked file > 2 MiB, except an explicit allowlist for the GPU glyph
 #     atlas: it is a product asset generated once from the bundled fonts, so it
@@ -23,7 +24,7 @@
 # Exit:  0 within budget, 1 over budget / unmeasurable / tracked build cache.
 set -eu
 ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
-TOTAL_BUDGET_BYTES=$((12 * 1024 * 1024))
+TOTAL_BUDGET_BYTES=$((13 * 1024 * 1024))
 FILE_BUDGET_BYTES=$((2 * 1024 * 1024))
 ATLAS_MAX_BYTES=$((5 * 1024 * 1024))
 ATLAS_ALLOWLIST='lib/xsui/assets/fonts/chromium_text_atlas.bin'

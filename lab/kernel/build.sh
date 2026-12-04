@@ -8,7 +8,7 @@ cd -- "$(dirname -- "$(readlink -f -- "$0")")"
 
 LIBKRUNFW_COMMIT="db0518617a013fa4af34722aaa7268962b31085b"
 BUILD_DIR="${XSPROF_LAB_KERNEL_BUILD:-$PWD/build}"
-PATCH="$PWD/config-xsprof.patch"
+PATCHES=("$PWD/config-xsprof.patch" "$PWD/makefile-strip.patch")
 SRC="$BUILD_DIR/libkrunfw"
 
 mkdir -p "$BUILD_DIR"
@@ -19,13 +19,15 @@ fi
 git -C "$SRC" fetch --depth 1 origin "$LIBKRUNFW_COMMIT"
 git -C "$SRC" checkout --detach "$LIBKRUNFW_COMMIT"
 
-# Keep the patch idempotent: a repeated build must not fail on an applied diff.
-if git -C "$SRC" apply --reverse --check "$PATCH" >/dev/null 2>&1; then
-	echo "config patch already applied"
-else
-	git -C "$SRC" apply --check "$PATCH"
-	git -C "$SRC" apply "$PATCH"
-fi
+# Keep the patches idempotent: a repeated build must not fail on an applied diff.
+for PATCH in "${PATCHES[@]}"; do
+	if git -C "$SRC" apply --reverse --check "$PATCH" >/dev/null 2>&1; then
+		echo "${PATCH##*/} already applied"
+	else
+		git -C "$SRC" apply --check "$PATCH"
+		git -C "$SRC" apply "$PATCH"
+	fi
+done
 
 # bin2cbundle.py needs pyelftools, which distribution Python often lacks.
 VENV="$BUILD_DIR/venv"
@@ -55,4 +57,4 @@ LIB="$SRC/libkrunfw.so.5.5.0"
 }
 printf '\nbuilt: %s\n' "$LIB"
 sha256sum "$LIB"
-printf 'kernel: Linux 6.18.60, config: config-xsprof.patch at %s\n' "$LIBKRUNFW_COMMIT"
+printf 'kernel: Linux 6.18.60, lab patches: %s\n' "$LIBKRUNFW_COMMIT"

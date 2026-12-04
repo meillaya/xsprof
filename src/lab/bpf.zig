@@ -10,6 +10,7 @@
 //! error: there is no default and no partial success.
 
 const std = @import("std");
+const common = @import("common.zig");
 const markers_mod = @import("markers.zig");
 const scenario = @import("scenario.zig");
 
@@ -188,11 +189,14 @@ fn fileSize(io: std.Io, path: []const u8) !u64 {
 }
 
 /// The first informative line of a bounded error file, capped for one-line
-/// refusal messages. Missing files read as an empty string.
+/// refusal messages. The read goes through the verified guest-file boundary;
+/// missing, oversized, and non-regular files keep their own wording.
 fn firstErrorLine(io: std.Io, allocator: std.mem.Allocator, path: []const u8) ![]const u8 {
-    const bytes = std.Io.Dir.cwd().readFileAlloc(io, path, allocator, .limited(max_error_read_bytes)) catch |err| switch (err) {
+    const bytes = common.readGuestFileAlloc(io, allocator, path, max_error_read_bytes) catch |err| switch (err) {
         error.FileNotFound => return "",
-        error.StreamTooLong => return "error output is larger than 4 KiB",
+        error.FileTooBig => return "error output is larger than 4 KiB",
+        error.NotRegular => return "error output is not a regular file",
+        error.UnstableGuestFile => return "error output changed while being read",
         else => return err,
     };
     var lines = std.mem.splitScalar(u8, bytes, '\n');
@@ -221,6 +225,29 @@ pub const Collected = struct {
     /// The first refusal across programs, in scenario order; null on success.
     failure: ?[]const u8,
 };
+
+const GuestCopy = enum { ok, missing, too_big, not_regular, unstable };
+
+fn copyGuestEvidence(io: std.Io, source: []const u8, dest: []const u8, max_bytes: u64) !GuestCopy {
+    _ = common.copyGuestFile(io, source, dest, max_bytes) catch |err| switch (err) {
+        error.FileNotFound => return .missing,
+        error.FileTooBig => return .too_big,
+        error.NotRegular => return .not_regular,
+        error.UnstableGuestFile => return .unstable,
+        else => return err,
+    };
+    return .ok;
+}
+
+fn errorDetail(io: std.Io, allocator: std.mem.Allocator, state: GuestCopy, path: []const u8) ![]const u8 {
+    return switch (state) {
+        .ok => try firstErrorLine(io, allocator, path),
+        .missing => "no error output",
+        .too_big => "error output is larger than the 256 KiB cap",
+        .not_regular => "error output is not a regular file",
+        .unstable => "error output changed while it was copied",
+    };
+}
 
 /// Verify and copy the guest's bpftrace evidence into `DIR/lab/bpf/`. The
 /// rows are sorted by id for `bpf.jsonl`; a refusal is also returned with the
@@ -281,38 +308,38 @@ pub fn collect(
         const output_source = try std.fmt.allocPrint(allocator, "{s}/bpf/{s}.txt", .{ share_dir, program.id });
         const error_source = try std.fmt.allocPrint(allocator, "{s}/bpf/{s}.err", .{ share_dir, program.id });
 
-        var output_missing = false;
-        var error_missing = false;
+        const output_state = try copyGuestEvidence(io, output_source, output_dest, max_output_bytes);
+        const error_state = try copyGuestEvidence(io, error_source, error_dest, max_error_bytes);
         var output_bytes: u64 = 0;
         var error_bytes: u64 = 0;
-        std.Io.Dir.copyFileAbsolute(output_source, output_dest, io, .{}) catch |err| switch (err) {
-            error.FileNotFound => output_missing = true,
-            else => return err,
-        };
-        std.Io.Dir.copyFileAbsolute(error_source, error_dest, io, .{}) catch |err| switch (err) {
-            error.FileNotFound => error_missing = true,
-            else => return err,
-        };
-        if (!output_missing) output_bytes = try fileSize(io, output_dest);
-        if (!error_missing) error_bytes = try fileSize(io, error_dest);
+        if (output_state == .ok) output_bytes = try fileSize(io, output_dest);
+        if (error_state == .ok) error_bytes = try fileSize(io, error_dest);
 
         var row_failure: ?[]const u8 = null;
         if (!attached) {
-            const detail = if (error_missing) "no error output" else try firstErrorLine(io, allocator, error_dest);
+            const detail = try errorDetail(io, allocator, error_state, error_dest);
             row_failure = try std.fmt.allocPrint(allocator, "bpftrace \"{s}\" did not attach: {s}", .{ program.id, detail });
         } else if (early) {
-            const detail = if (error_missing) "no error output" else try firstErrorLine(io, allocator, error_dest);
+            const detail = try errorDetail(io, allocator, error_state, error_dest);
             row_failure = try std.fmt.allocPrint(allocator, "bpftrace \"{s}\" exited before the window closed (exit {d}): {s}", .{ program.id, exit_value, detail });
         } else if (killed) {
             row_failure = try std.fmt.allocPrint(allocator, "bpftrace \"{s}\" did not stop on SIGINT; its map output may be incomplete", .{program.id});
-        } else if (output_missing) {
+        } else if (output_state == .missing) {
             row_failure = try std.fmt.allocPrint(allocator, "bpftrace \"{s}\" wrote no output file", .{program.id});
-        } else if (error_missing) {
+        } else if (output_state == .not_regular) {
+            row_failure = try std.fmt.allocPrint(allocator, "bpftrace \"{s}\" output is not a regular file", .{program.id});
+        } else if (output_state == .unstable) {
+            row_failure = try std.fmt.allocPrint(allocator, "bpftrace \"{s}\" output changed while it was copied", .{program.id});
+        } else if (error_state == .missing) {
             row_failure = try std.fmt.allocPrint(allocator, "bpftrace \"{s}\" wrote no error file", .{program.id});
-        } else if (output_bytes > max_output_bytes) {
-            row_failure = try std.fmt.allocPrint(allocator, "bpftrace \"{s}\" output is {d} bytes (cap {d})", .{ program.id, output_bytes, max_output_bytes });
-        } else if (error_bytes > max_error_bytes) {
-            row_failure = try std.fmt.allocPrint(allocator, "bpftrace \"{s}\" error output is {d} bytes (cap {d})", .{ program.id, error_bytes, max_error_bytes });
+        } else if (error_state == .not_regular) {
+            row_failure = try std.fmt.allocPrint(allocator, "bpftrace \"{s}\" error output is not a regular file", .{program.id});
+        } else if (error_state == .unstable) {
+            row_failure = try std.fmt.allocPrint(allocator, "bpftrace \"{s}\" error output changed while it was copied", .{program.id});
+        } else if (output_state == .too_big) {
+            row_failure = try std.fmt.allocPrint(allocator, "bpftrace \"{s}\" output is over the {d}-byte cap", .{ program.id, max_output_bytes });
+        } else if (error_state == .too_big) {
+            row_failure = try std.fmt.allocPrint(allocator, "bpftrace \"{s}\" error output is over the {d}-byte cap", .{ program.id, max_error_bytes });
         } else if (!std.mem.eql(u8, guest_sha, host_sha)) {
             row_failure = try std.fmt.allocPrint(allocator, "the guest hashed bpf program \"{s}\" differently", .{program.id});
         }
@@ -573,7 +600,13 @@ test "collect refuses over-cap output and sorts rows by id" {
     try testing.expectEqualStrings("p1", collected.rows[0].id);
     try testing.expectEqualStrings("p2", collected.rows[1].id);
     try testing.expectEqual(true, collected.rows[1].attached);
-    try testing.expectEqual(@as(u64, max_output_bytes + 1), collected.rows[1].output_bytes);
+    // The verified copy refuses an over-cap file before creating the evidence
+    // copy, so the row records zero bytes and the destination never exists.
+    try testing.expectEqual(@as(u64, 0), collected.rows[1].output_bytes);
+    try testing.expectError(
+        error.FileNotFound,
+        std.Io.Dir.accessAbsolute(testing.io, try std.fmt.allocPrint(allocator, "{s}/bpf/p2.txt", .{lab_dir}), .{}),
+    );
     try testing.expect(collected.failure != null);
     try testing.expect(std.mem.indexOf(u8, collected.failure.?, "cap") != null);
 }

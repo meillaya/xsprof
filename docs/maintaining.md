@@ -79,7 +79,7 @@ on a production host.
 
 A trust-first repository must stay cheap to clone, mirror, and review:
 
-- **Tracked tree ≤ 12 MiB total**; **no tracked file > 2 MiB**, with one exact
+- **Tracked tree ≤ 13 MiB total**; **no tracked file > 2 MiB**, with one exact
   allowlist entry for the GPU glyph atlas
   (`lib/xsui/assets/fonts/chromium_text_atlas.bin`, ≤ 5 MiB, generated once from
   bundled fonts).

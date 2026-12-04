@@ -1,5 +1,46 @@
 # Changelog
 
+## 1.0.0 — 2026-12-04
+
+Stability release for the lab pivot: the pinned lab kernel now ships BTF, the
+eBPF lane proves CO-RE field access, and host-side evidence collection treats
+the guest-writable share as untrusted input. Record mode is unchanged and
+read-only; the viewer stays frozen and lab windows replay through it.
+
+### Added
+
+- BTF in the lab kernel: `CONFIG_DEBUG_INFO_BTF` on the same libkrunfw 5.5.0 /
+  Linux 6.18.60 pin. A Makefile patch strips DWARF before the bundle; `.BTF`
+  survives and the guest exposes `/sys/kernel/btf/vmlinux`. The btf-core fixture
+  attaches a CO-RE kprobe (`struct task_struct` field access through `arg0`).
+- Guest-share boundary: the host refuses symlinks and non-regular files,
+  requires the opened inode and size to match the `lstat`, and copies with an
+  exclusive bounded stream (1 GiB window; 1 MiB/256 KiB BPF).
+- Lab windows replay through the existing viewer; no new route until
+  `ui-spec/v2`.
+
+### Changed
+
+- The lab kernel asset is rebuilt: 31,786,688 bytes (+24.7%; `.BTF` plus
+  bin2cbundle alignment padding), new sha256, recipe updated.
+- LSM attach is not part of 1.0: bpftrace has no LSM probe type, so it needs a
+  libbpf/bpftool lane. The kernel keeps `CONFIG_BPF_LSM` and `bpf` in
+  `CONFIG_LSM` for that lane.
+- The tracked-tree budget is 13 MiB: the 12 MiB post-diet target plus the lab
+  subsystem, still with no evidence, media, or vendor trees.
+- Lab docs now match the code: markers instead of a result file, the ledger as
+  the mutation record (no guest flag in the closed event schema), and the
+  guest-file residual races in the threat model.
+
+### Verification
+
+- `qa/lab_smoke.sh` on the CachyOS host: mutation, eBPF, BTF/CO-RE, and A/B
+  cases pass; the BTF kprobe map contains real comm names.
+- `qa/unkernel_replay.sh`: aarch64 CLI and canonical `why`/`metrics` in
+  Debian 13 aarch64 under unkernel.
+- `./tools/zig build check` and `test`; `version_sync`, `docs_links`, and
+  `repo_size` pass.
+
 ## 0.8.0 — 2026-12-04
 
 VM lab mode: a disposable Linux guest where declared mutations and eBPF are

@@ -11,10 +11,12 @@
 # script generation, evidence bytes, refusal mapping).
 #
 # Usage: sh qa/lab_smoke.sh [SCENARIO...]
-# Default: fixtures/lab/sched-tunable.scenario.json (mutation + recorder) and
+# Default: fixtures/lab/sched-tunable.scenario.json (mutation + recorder),
 # fixtures/lab/bpf-sched.scenario.json (two bpftrace programs beside the
-# recorder). Positional scenarios replace those `lab run` cases; the A/B case
-# on fixtures/lab/ab-sched.scenario.json always runs.
+# recorder), and fixtures/lab/btf-core.scenario.json (a CO-RE kprobe, which
+# only attaches when the kernel has BTF). Positional scenarios replace those
+# `lab run` cases; the A/B case on fixtures/lab/ab-sched.scenario.json always
+# runs.
 # Prereqs:
 #   lab/kernel/build.sh                         # builds the lab libkrunfw
 #   ./tools/zig build                           # host binary + guest agent
@@ -23,7 +25,7 @@ set -eu
 
 ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 BIN=${XSPROF_BIN:-"$ROOT/zig-out/bin/xsprof"}
-SCENARIOS=${*:-"$ROOT/fixtures/lab/sched-tunable.scenario.json $ROOT/fixtures/lab/bpf-sched.scenario.json"}
+SCENARIOS=${*:-"$ROOT/fixtures/lab/sched-tunable.scenario.json $ROOT/fixtures/lab/bpf-sched.scenario.json $ROOT/fixtures/lab/btf-core.scenario.json"}
 
 say() { printf 'lab_smoke: %s\n' "$*"; }
 fail() {
@@ -88,13 +90,14 @@ PY
 
     if grep -q '"bpf"' "$SCENARIO"; then
         [ -s "$OUT/lab/bpf.jsonl" ] || fail "missing or empty evidence file: lab/bpf.jsonl"
-        python3 - "$OUT" <<'PY'
+        python3 - "$OUT" "$NAME" <<'PY'
 import hashlib
 import json
 import os
 import sys
 
 out = sys.argv[1]
+scenario = sys.argv[2]
 rows = []
 with open(os.path.join(out, "lab/bpf.jsonl"), encoding="utf-8") as handle:
     for line in handle:
@@ -125,6 +128,8 @@ for row in rows:
         raise SystemExit(f"output_bytes mismatch for {row['id']}.txt")
     if os.path.getsize(base + ".err") != row["error_bytes"]:
         raise SystemExit(f"error_bytes mismatch for {row['id']}.err")
+    if scenario == "btf-core" and os.path.getsize(base + ".txt") == 0:
+        raise SystemExit(f"bpftrace program {row['id']} produced no map output")
 print(f"lab_smoke: parsed {len(rows)} bpftrace rows ({', '.join(ids)})")
 PY
     else

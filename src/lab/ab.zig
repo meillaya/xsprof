@@ -442,10 +442,12 @@ pub fn run(io: std.Io, allocator: std.mem.Allocator, env: state_paths.Env, opts:
 
     // Each bundle directory is self-contained: copy its window next to the
     // summary so the summary's artifact names resolve inside that directory.
+    // The copies go through the verified guest-file boundary as well, so the
+    // bundled window is regular, stable, and within the same 1 GiB cap.
     const baseline_bundle_window = try common.join(allocator, baseline_dir, "window.ndjson");
     const branch_bundle_window = try common.join(allocator, branch_dir, "window.ndjson");
-    try common.copyFile(io, baseline.window_path, baseline_bundle_window, false);
-    try common.copyFile(io, branch.window_path, branch_bundle_window, false);
+    _ = try common.copyGuestFile(io, baseline.window_path, baseline_bundle_window, evidence.max_guest_window_bytes);
+    _ = try common.copyGuestFile(io, branch.window_path, branch_bundle_window, evidence.max_guest_window_bytes);
     const baseline_bundle = incident_bundle.writeWindow(io, allocator, .{
         .out = baseline_dir,
         .window = baseline_bundle_window,

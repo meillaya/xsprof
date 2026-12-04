@@ -42,8 +42,10 @@ there is no tracefs and no sched tracepoint. `bpftrace` fails with
 The lab kernel is the pinned libkrunfw build with these options added on top of
 Linux 6.18.60: FTRACE, FUNCTION_TRACER, DYNAMIC_FTRACE, TRACEPOINTS,
 EVENT_TRACING, DEBUG_FS, KPROBES, KPROBE_EVENTS, UPROBES, UPROBE_EVENTS,
-KRETPROBES, FTRACE_SYSCALLS, BPF_EVENTS, BPF_LSM, BPF_JIT, STACKTRACE.
-`CONFIG_LSM` keeps `bpf`.
+KRETPROBES, FTRACE_SYSCALLS, BPF_EVENTS, BPF_LSM, BPF_JIT, STACKTRACE,
+DEBUG_INFO, DEBUG_INFO_DWARF5, DEBUG_INFO_BTF. BTF gives the guest
+`/sys/kernel/btf/vmlinux` for CO-RE field access; the build strips DWARF from
+`vmlinux` before it is bundled and keeps `.BTF`. `CONFIG_LSM` keeps `bpf`.
 
 Verification on 2026-12-03: the guest reports `/sys/kernel/tracing`, the kernel
 registers the mount points from `tracefs_init` and `debugfs_init`, and a three
@@ -110,9 +112,10 @@ the eBPF lane is a single-VM feature.
 ## Session protocol
 
 - Control: `smolvm machine exec`.
-- Evidence: a host directory mounted into the guest. The guest agent writes
-  canonical NDJSON and a result file, then exits. No socket is required for the
-  first cut.
+- Evidence: a host directory mounted into the guest. The guest agent writes the
+  canonical NDJSON window; the shell script prints `XSPROF key=value` markers on
+  stdout, which the host parses after the exec returns. No socket and no result
+  file are required.
 - Guest agent: a static Zig binary built from `src/guest/`, reusing
   `src/capture/` and `src/core/`. It runs as root inside the VM.
 
@@ -129,10 +132,16 @@ checkpoint, not a per-mutation snapshot.
 
 ## eBPF
 
-Tracepoints, kprobes, and uprobes from `bpftrace` scripts or libbpf objects. The
-guest agent records program sha256, verifier output, attach point, and the event
-stream. Evidence gains `xsprof/bpf-event/v1` rows. LSM hooks come after the
-first release, with a dedicated scenario.
+Tracepoints, kprobes, uprobes, and CO-RE field access from `bpftrace` text;
+libbpf objects are not implemented. The guest writes each program, attaches it
+beside the recorder, and stops it with SIGINT so maps dump. Evidence is
+`lab/bpf.jsonl` (sha256, attach liveness, exit status, sizes) plus
+`lab/bpf/<id>.{bt,txt,err}`; an attach or verifier failure keeps the error file
+and refuses the run. The attach point is the program text, and a verifier
+record exists only when attach fails. CO-RE kprobes are covered by
+`fixtures/lab/btf-core.scenario.json`. The kernel enables BPF LSM, but bpftrace
+has no LSM probe type (PR #1347 closed unmerged, issue #4182 open), so LSM
+attach needs a libbpf or bpftool lane and is not part of 1.0.
 
 ## Evidence
 
@@ -159,8 +168,8 @@ REFUSE, never a silent fallback.
 ## Gates
 
 - schema and unit tests in `check`; scenario fixtures under `fixtures/lab/`;
-- `lab-smoke`, KVM only: `lab run` on the mutation and bpf fixtures and one
-  `lab ab` case, with evidence/branches/compare assertions;
+- `lab-smoke`, KVM only: `lab run` on the mutation, bpf, and btf-core fixtures
+  and one `lab ab` case, with evidence/branches/compare assertions;
 - replay lane, no KVM: `qa/unkernel_replay.sh` cross-builds the aarch64 CLI and
   runs `why` and `metrics` on a fixture in Debian 13 aarch64 under unkernel,
   asserting canonical bytes against the expected report; this is the portable
@@ -173,9 +182,12 @@ REFUSE, never a silent fallback.
 - **M0** (two weeks): `lab run` command, scenario v1, smolvm backend, one
   sysctl mutation, evidence bundle.
 - **M1** (four weeks): eBPF lane, checkpoint and branch A/B, `lab-smoke` gate.
-- **M2** (six weeks): unkernel replay lane, docs, Lab route in the viewer under
-  `ui-spec/v2`, release 0.8.
-- **M3**: LSM hooks, BTF and CO-RE, threat model, benchmarks, 1.0.
+- **M2** (six weeks): unkernel replay lane, docs, release 0.8. Lab windows
+  replay through the existing viewer (`xsprof ui --replay DIR/window.ndjson`);
+  a dedicated Lab route waits for `ui-spec/v2`.
+- **M3** (shipped in 1.0): BTF and CO-RE kprobes with the btf-core fixture and
+  lab-smoke attachment checks; BPF LSM is enabled but needs a libbpf or
+  bpftool lane; threat model and the measured 1.0 evidence.
 
 ## Out of scope
 

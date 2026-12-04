@@ -4,9 +4,14 @@
 //! `DIR/.lab/` (state, home, tmp, lib, share), mount the same guest agent, and
 //! must delete every machine on every path. These helpers live here so the two
 //! orchestrators cannot drift: path handling, the bounded failure line, the
-//! libkrunfw link directory, and best-effort stop/delete.
+//! libkrunfw link directory, and best-effort stop/delete. Everything the host
+//! reads back from the guest-writable share goes through the verified
+//! guest-file boundary below: final-component symlinks and other non-regular
+//! files are refused, sizes are checked before and after open, and copies are
+//! streamed into an exclusive 0600 destination under a hard byte cap.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const backend = @import("backend.zig");
 const scenario_mod = @import("scenario.zig");
 const smolvm = @import("smolvm.zig");
@@ -161,6 +166,96 @@ pub fn sha256File(io: std.Io, path: []const u8) ![64]u8 {
     return std.fmt.bytesToHex(digest, .lower);
 }
 
+/// Refusals specific to a guest-controlled path. IO errors keep their normal
+/// names; callers can distinguish these from a missing file.
+pub const GuestFileError = error{
+    /// The path is not a regular file (symlink, FIFO, directory, device, ...).
+    NotRegular,
+    /// The listed or streamed size exceeds the caller's cap.
+    FileTooBig,
+    /// The opened inode/size/kind no longer matches the lstat (swap race).
+    UnstableGuestFile,
+};
+
+const guest_chunk_bytes = 64 * 1024;
+
+/// lstat without following the final component. A symlink is reported as
+/// `.sym_link` and refused before any open, so the host never opens a guest
+/// symlink target.
+fn listGuestFile(io: std.Io, source: []const u8) !std.Io.File.Stat {
+    const listed = try std.Io.Dir.cwd().statFile(io, source, .{ .follow_symlinks = false });
+    if (listed.kind != .file) return error.NotRegular;
+    return listed;
+}
+
+/// The opened descriptor must be the same regular file the lstat saw: same
+/// kind, inode, and size. This closes the path swap between lstat and open.
+fn sameGuestFile(listed: std.Io.File.Stat, opened: std.Io.File.Stat) bool {
+    return listed.kind == .file and
+        opened.kind == .file and
+        listed.inode == opened.inode and
+        listed.size == opened.size;
+}
+
+fn openVerifiedGuestFile(io: std.Io, source: []const u8, listed: std.Io.File.Stat) !std.Io.File {
+    const file = try std.Io.Dir.openFileAbsolute(io, source, .{});
+    errdefer file.close(io);
+    if (!sameGuestFile(listed, try file.stat(io))) return error.UnstableGuestFile;
+    return file;
+}
+
+/// Copy one guest-produced file to a host destination through the verified
+/// boundary. The destination is created exclusively with mode 0600; the copy
+/// is streamed and aborts (deleting the partial file) as soon as the byte
+/// count exceeds `max_bytes`. Returns the number of bytes copied.
+pub fn copyGuestFile(io: std.Io, source: []const u8, dest: []const u8, max_bytes: u64) !u64 {
+    const listed = try listGuestFile(io, source);
+    if (listed.size > max_bytes) return error.FileTooBig;
+    const source_file = try openVerifiedGuestFile(io, source, listed);
+    defer source_file.close(io);
+
+    const dest_file = try std.Io.Dir.createFileAbsolute(io, dest, .{
+        .exclusive = true,
+        .permissions = std.Io.File.Permissions.fromMode(0o600),
+    });
+    errdefer {
+        dest_file.close(io);
+        std.Io.Dir.deleteFileAbsolute(io, dest) catch {};
+    }
+
+    var file_buffer: [guest_chunk_bytes]u8 = undefined;
+    var reader = source_file.readerStreaming(io, &file_buffer);
+    var chunk: [guest_chunk_bytes]u8 = undefined;
+    var total: u64 = 0;
+    while (true) {
+        const count = try reader.interface.readSliceShort(&chunk);
+        if (count == 0) break;
+        const amount: u64 = @intCast(count);
+        if (amount > max_bytes - total) return error.FileTooBig;
+        try dest_file.writeStreamingAll(io, chunk[0..count]);
+        total += amount;
+    }
+    dest_file.close(io);
+    return total;
+}
+
+/// Read one guest-produced file into memory through the same verified
+/// boundary and with the same byte cap. The caller owns the returned slice.
+pub fn readGuestFileAlloc(io: std.Io, allocator: std.mem.Allocator, source: []const u8, max_bytes: u64) ![]u8 {
+    const listed = try listGuestFile(io, source);
+    if (listed.size > max_bytes) return error.FileTooBig;
+    const file = try openVerifiedGuestFile(io, source, listed);
+    defer file.close(io);
+
+    var file_buffer: [guest_chunk_bytes]u8 = undefined;
+    var reader = file.readerStreaming(io, &file_buffer);
+    const limit: usize = @intCast(@min(max_bytes, @as(u64, std.math.maxInt(usize))));
+    return reader.interface.allocRemaining(allocator, .limited(limit)) catch |err| switch (err) {
+        error.StreamTooLong => error.FileTooBig,
+        else => |other| other,
+    };
+}
+
 test "sha256File matches a known vector" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -177,4 +272,141 @@ test "sha256File matches a known vector" {
         "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
         &try sha256File(std.testing.io, path),
     );
+}
+
+fn tmpPath(tmp: *std.testing.TmpDir, allocator: std.mem.Allocator, name: []const u8) ![]const u8 {
+    var buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const len = try tmp.dir.realPath(std.testing.io, &buffer);
+    return std.fmt.allocPrint(allocator, "{s}/{s}", .{ buffer[0..len], name });
+}
+
+fn writeTestFile(path: []const u8, bytes: []const u8) !void {
+    const file = try std.Io.Dir.createFileAbsolute(std.testing.io, path, .{});
+    defer file.close(std.testing.io);
+    try file.writeStreamingAll(std.testing.io, bytes);
+}
+
+test "copyGuestFile copies a regular file exclusively at 0600" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    const io = std.testing.io;
+    const source = try tmpPath(&tmp, allocator, "source");
+    const dest = try tmpPath(&tmp, allocator, "dest");
+    try writeTestFile(source, "hello");
+
+    try std.testing.expectEqual(@as(u64, 5), try copyGuestFile(io, source, dest, 64));
+    const stat = try std.Io.Dir.cwd().statFile(io, dest, .{ .follow_symlinks = false });
+    try std.testing.expectEqual(std.Io.File.Kind.file, stat.kind);
+    try std.testing.expectEqual(@as(u64, 5), stat.size);
+    try std.testing.expectEqual(@as(std.posix.mode_t, 0o600), stat.permissions.toMode() & 0o777);
+
+    // The destination is created exclusively: a second copy must not replace it.
+    try std.testing.expectError(error.PathAlreadyExists, copyGuestFile(io, source, dest, 64));
+
+    const bytes = try readGuestFileAlloc(io, allocator, source, 64);
+    try std.testing.expectEqualStrings("hello", bytes);
+}
+
+test "guest file helpers refuse a final-component symlink" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    const io = std.testing.io;
+    const target = try tmpPath(&tmp, allocator, "target");
+    const link = try tmpPath(&tmp, allocator, "link");
+    const dest = try tmpPath(&tmp, allocator, "dest");
+    try writeTestFile(target, "host secret");
+    try std.Io.Dir.symLinkAbsolute(io, target, link, .{});
+
+    try std.testing.expectError(error.NotRegular, copyGuestFile(io, link, dest, 64));
+    try std.testing.expectError(error.FileNotFound, std.Io.Dir.accessAbsolute(io, dest, .{}));
+    try std.testing.expectError(error.NotRegular, readGuestFileAlloc(io, allocator, link, 64));
+}
+
+test "guest file helpers refuse a directory" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    const io = std.testing.io;
+    const dir = try tmpPath(&tmp, allocator, "dir");
+    const dest = try tmpPath(&tmp, allocator, "dest");
+    try std.Io.Dir.createDirAbsolute(io, dir, .default_dir);
+
+    try std.testing.expectError(error.NotRegular, copyGuestFile(io, dir, dest, 64));
+    try std.testing.expectError(error.FileNotFound, std.Io.Dir.accessAbsolute(io, dest, .{}));
+    try std.testing.expectError(error.NotRegular, readGuestFileAlloc(io, allocator, dir, 64));
+}
+
+test "guest file helpers refuse a FIFO without opening it" {
+    if (comptime builtin.os.tag == .linux) {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena.deinit();
+        const allocator = arena.allocator();
+        const io = std.testing.io;
+        const fifo = try tmpPath(&tmp, allocator, "fifo");
+        const fifo_z = try allocator.allocSentinel(u8, fifo.len, 0);
+        @memcpy(fifo_z, fifo);
+        const dest = try tmpPath(&tmp, allocator, "dest");
+        const rc = std.os.linux.mknod(fifo_z.ptr, std.os.linux.S.IFIFO | 0o600, 0);
+        if (std.os.linux.errno(rc) != .SUCCESS) return error.SkipZigTest;
+
+        try std.testing.expectError(error.NotRegular, copyGuestFile(io, fifo, dest, 64));
+        try std.testing.expectError(error.FileNotFound, std.Io.Dir.accessAbsolute(io, dest, .{}));
+        try std.testing.expectError(error.NotRegular, readGuestFileAlloc(io, allocator, fifo, 64));
+    } else {
+        return error.SkipZigTest;
+    }
+}
+
+test "guest file helpers refuse over-cap sources before creating the destination" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    const io = std.testing.io;
+    const source = try tmpPath(&tmp, allocator, "source");
+    const dest = try tmpPath(&tmp, allocator, "dest");
+    try writeTestFile(source, "123456789");
+
+    try std.testing.expectError(error.FileTooBig, copyGuestFile(io, source, dest, 8));
+    try std.testing.expectError(error.FileNotFound, std.Io.Dir.accessAbsolute(io, dest, .{}));
+    try std.testing.expectError(error.FileTooBig, readGuestFileAlloc(io, allocator, source, 8));
+
+    // Exactly at the cap is allowed.
+    try std.testing.expectEqual(@as(u64, 9), try copyGuestFile(io, source, try tmpPath(&tmp, allocator, "exact"), 9));
+}
+
+test "sameGuestFile rejects an inode, size, or kind change" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    const io = std.testing.io;
+    const source = try tmpPath(&tmp, allocator, "source");
+    try writeTestFile(source, "abc");
+    const listed = try std.Io.Dir.cwd().statFile(io, source, .{ .follow_symlinks = false });
+    try std.testing.expect(sameGuestFile(listed, listed));
+
+    var changed = listed;
+    changed.inode +%= 1;
+    try std.testing.expect(!sameGuestFile(listed, changed));
+
+    changed = listed;
+    changed.size += 1;
+    try std.testing.expect(!sameGuestFile(listed, changed));
+
+    changed = listed;
+    changed.kind = .directory;
+    try std.testing.expect(!sameGuestFile(listed, changed));
 }

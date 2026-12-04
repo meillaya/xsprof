@@ -30,9 +30,10 @@ WASM, HTTP, or server surface.
   inside its VM, only through the scenario allowlist, and the guest mutations
   are recorded in `lab/mutations.jsonl`. Event rows keep `host_mutation=false`;
   the closed event schema has no guest flag.
-- **BPF is guest-only.** Host BPF loading stays refused. Inside the lab VM,
-  bpftrace scripts and libbpf objects are allowed; program hashes and verifier
-  output are evidence.
+- **BPF is guest-only.** Host BPF loading is refused, except the existing
+  hypervisor-marked `bpf-gate` no-op probe; the lab path issues no host BPF
+  syscall. Inside the lab VM, bpftrace scripts are allowed; program hashes and
+  verifier output are evidence.
 - **No privilege escalation.** Capability probes return READY/DEGRADED/SKIP/
   REFUSE with a reason; they never elevate or suggest elevation.
 - **No runtime dependencies in record mode.** Build with Zig std and system
@@ -57,7 +58,8 @@ WASM, HTTP, or server surface.
 - **No hidden network.** No telemetry, no external fonts/CDNs, no listening
   socket, no outbound request from the product.
 - **No committed evidence, media, or vendor corpora.** Keep the tracked tree
-  small: `qa/repo_size.sh` budgets 12 MiB total and 2 MiB per file (exact glyph
+  small: `qa/repo_size.sh` budgets 13 MiB total and 2 MiB per file (the 12 MiB
+  post-diet target plus the lab subsystem; exact glyph
   atlas allowlist). Verification evidence is attached to GitHub releases, not
   committed.
 - **Schema-validated wire.** Canonical `xsprof/*` JSON in `schemas/xsprof/`,

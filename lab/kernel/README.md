@@ -1,30 +1,54 @@
 # Lab kernel
 
 The VM kernel the lab mode runs. It is libkrunfw (the guest firmware smolvm
-loads) built from Linux 6.18.60 with tracing enabled, so the guest has tracefs,
-sched tracepoints, kprobes, and the BPF tracing hooks.
+loads) built from Linux 6.18.60 with tracing and BTF enabled, so the guest has
+tracefs, sched tracepoints, kprobes, the BPF tracing hooks, and
+`/sys/kernel/btf/vmlinux` for CO-RE.
 
 ## Why a custom kernel
 
-The stock libkrunfw kernel sets `CONFIG_BPF_SYSCALL` and `CONFIG_PERF_EVENTS`,
-but not `CONFIG_FTRACE` and `CONFIG_DEBUG_FS`. There is no tracefs, so
-`bpftrace` fails with:
+The stock libkrunfw kernel sets `CONFIG_BPF_SYSCALL` and
+`CONFIG_PERF_EVENTS`, but not `CONFIG_FTRACE` and `CONFIG_DEBUG_FS`. There is no
+tracefs, so `bpftrace` fails with:
 
 ```
 ERROR: Failed to open kernel function info: Error reading events from
 /sys/kernel/tracing/available_events (No such file or directory)
 ```
 
+The stock config also has no BTF (`CONFIG_DEBUG_INFO_NONE=y`), so CO-RE field
+access is unavailable there.
+
 ## What the patch adds
 
-`config-xsprof.patch` appends 16 options to `config-libkrunfw_x86_64`:
+`config-xsprof.patch` appends 19 options to `config-libkrunfw_x86_64`:
 
 FTRACE, FUNCTION_TRACER, DYNAMIC_FTRACE, TRACEPOINTS, EVENT_TRACING, DEBUG_FS,
 KPROBES, KPROBE_EVENTS, UPROBES, UPROBE_EVENTS, KRETPROBES, FTRACE_SYSCALLS,
-BPF_EVENTS, BPF_LSM, BPF_JIT, STACKTRACE.
+BPF_EVENTS, BPF_LSM, BPF_JIT, STACKTRACE, DEBUG_INFO, DEBUG_INFO_DWARF5,
+DEBUG_INFO_BTF.
 
-`CONFIG_DEBUG_INFO_BTF` stays off: the first release traces tracepoints, not
-CO-RE. `CONFIG_LSM` already keeps `bpf` after `olddefconfig`.
+BTF gives the guest `/sys/kernel/btf/vmlinux`, so a CO-RE kprobe such as
+`kprobe:try_to_wake_up { @[str(((struct task_struct *)arg0)->comm)] = count(); }` attaches.
+`CONFIG_DEBUG_INFO_REDUCED` and `CONFIG_DEBUG_INFO_SPLIT` stay off, and
+`CONFIG_LSM` keeps `bpf`.
+
+`makefile-strip.patch` runs `$(STRIP) --strip-debug` on `vmlinux` (x86_64 only)
+right before `bin2cbundle.py`, so the intermediate stays small. `.BTF` is not a
+debug section and is kept. The library would not grow from DWARF either way:
+`bin2cbundle.py` copies PT_LOAD segments only, so it grows by the `.BTF`
+section plus the alignment padding the larger RX segment adds.
+
+## BTF, CO-RE, and LSM
+
+`CONFIG_DEBUG_INFO_BTF` is what CO-RE needs, and it is the BTF that `bpftool`
+and libbpf read from the guest.
+
+BPF LSM is enabled in the kernel (`CONFIG_BPF_LSM`, `bpf` in `CONFIG_LSM`), but
+bpftrace has no LSM probe type: PR #1347 "Add lsm probe support" was closed
+unmerged and issue #4182 "Add support for LSM hooks" is open. `lsm:file_open`
+therefore does not exist in the lab; LSM attach needs a libbpf or bpftool
+loader and is planned for a later release.
 
 ## Build
 
@@ -33,9 +57,10 @@ lab/kernel/build.sh
 ```
 
 Pins libkrunfw at commit `db0518617a013fa4af34722aaa7268962b31085b` (libkrunfw
-5.5.0, Linux 6.18.60), applies the config patch, builds with the host compiler,
-and leaves `build/libkrunfw/libkrunfw.so.5.5.0`. `bc` comes from Nix when the
-host lacks it; `pyelftools` comes from a build-local venv.
+5.5.0, Linux 6.18.60), applies both patches, builds with the host compiler, and
+leaves `build/libkrunfw/libkrunfw.so.5.5.0`. `bc` comes from Nix when the host
+lacks it; `pyelftools` comes from a build-local venv. `pahole` must be on
+`PATH`; 1.32 built this kernel.
 
 ## Verify
 
@@ -46,17 +71,28 @@ lab/kernel/verify.sh
 Needs `/dev/kvm` and runs on the host, never in CI. It downloads smolvm 1.38.3
 into `build/`, assembles a lib dir with `libkrun.so`, `libkrun.so.2`, and the
 lab `libkrunfw.so.5`, then boots Alpine, mounts tracefs, traces
-`tracepoint:sched:sched_switch` for three seconds, round-trips a host mount, and
-runs a create/start/exec/delete lifecycle. Output is tee'd to
-`build/evidence/verify-<ts>.log`.
+`tracepoint:sched:sched_switch` for three seconds, round-trips a host mount,
+and runs a create/start/exec/delete lifecycle. Output is tee'd to
+`build/evidence/verify-<ts>.log`. The repository-level `qa/lab_smoke.sh` runs
+the `btf-core` scenario and requires its CO-RE row to attach with non-empty
+map output.
 
-Recorded on 2026-12-03 on the CachyOS host: the guest registered
+Recorded on 2026-12-04 on the CachyOS host with gcc 16.2.1 and pahole 1.32:
+`vmlinux` is 39,383,064 bytes after the strip, its `.BTF` section is 4,595,737
+bytes, no `.debug_*` section remains, `bpftool btf dump file vmlinux` reads
+247,825 lines, and the library payload contains the section. The library is
+31,786,688 bytes with sha256
+`0034cb22c1c397865ae0cd4998ebc1dede6a3bddc912c29430955ab445c16e80`, 6,291,456
+bytes over the earlier 25,495,232-byte build at this pin: 4,595,737 bytes of
+`.BTF`, 1,680,420 bytes of `bin2cbundle.py` alignment padding from the larger
+RX segment, and the rest section growth and rounding. A different compiler
+produces a different hash, so treat
+that value as the build record, not a reproducibility claim.
+
+Earlier tracing evidence (2026-12-03) still holds: the guest registered
 `/sys/kernel/tracing` and `/sys/kernel/debug`, `bpftrace 0.27.1` filled a
-per-comm map (`memfd:agent`, `swapper/N`, `kworker/*`), the host mount carried a
-file both ways, and the lifecycle passed. The built library hashed
-`dea7863c70c8e5236e124ca407cc75bbda331e13be99281ddd81b8c4fe17b1d0` with gcc
-16.2.1; a different compiler produces a different hash, so treat that value as
-the build record, not a reproducibility claim.
+per-comm map (`memfd:agent`, `swapper/N`, `kworker/*`), and the host mount
+carried a file both ways.
 
 ## Loading it
 
@@ -68,7 +104,7 @@ command must apply the same rule and REFUSE, never boot the stock kernel.
 ## Distribution
 
 The built library is a release asset, not a tracked file; the repository size
-budget forbids a 25 MiB binary. The recipe, the pinned commit, and the config
-patch are tracked so anyone can rebuild it. libkrunfw and the Linux kernel are
+budget forbids a 31 MiB binary. The recipe, the pinned commit, and both patches
+are tracked so anyone can rebuild it. libkrunfw and the Linux kernel are
 GPL-2.0 only; a distributed binary must be accompanied by the corresponding
 source, which is this recipe plus the pinned upstream trees.

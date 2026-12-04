@@ -7,9 +7,14 @@
 const std = @import("std");
 const json = @import("../core/json.zig");
 const bpf_mod = @import("bpf.zig");
+const common = @import("common.zig");
 const scenario_mod = @import("scenario.zig");
 
 const Writer = std.Io.Writer;
+
+/// The guest recorder's window is the largest thing read back from the
+/// guest-writable share; 80 MB sessions must pass, a hostile file must not.
+pub const max_guest_window_bytes: u64 = 1024 * 1024 * 1024;
 
 pub const GuestFacts = struct {
     image: []const u8,
@@ -145,12 +150,15 @@ pub fn writeBranches(io: std.Io, allocator: std.mem.Allocator, lab_dir: []const 
     try writeAll(io, path, text.written());
 }
 
-/// Copy the guest recorder's window out of the shared mount into DIR.
+/// Copy the guest recorder's window out of the shared mount into DIR through
+/// the verified guest-file boundary (regular file only, size and inode
+/// re-checked after open, streamed under the 1 GiB cap).
 pub fn collectWindow(io: std.Io, share_window: []const u8, out_window: []const u8) !u64 {
-    try std.Io.Dir.copyFileAbsolute(share_window, out_window, io, .{});
-    const file = try std.Io.Dir.openFileAbsolute(io, out_window, .{});
-    defer file.close(io);
-    return (try file.stat(io)).size;
+    return collectWindowBounded(io, share_window, out_window, max_guest_window_bytes);
+}
+
+fn collectWindowBounded(io: std.Io, share_window: []const u8, out_window: []const u8, max_bytes: u64) !u64 {
+    return common.copyGuestFile(io, share_window, out_window, max_bytes);
 }
 
 test "guest and mutation documents are canonical" {
@@ -259,4 +267,30 @@ test "branch rows are canonical and the baseline mutation list stays empty" {
             "\"vm\":\"xsprof-ab-child-1\",\"window_bytes\":202,\"window_sha256\":\"bb\"}\n",
         text,
     );
+}
+
+test "guest window collection enforces the 1 GiB bound before reading" {
+    try std.testing.expectEqual(@as(u64, 1024 * 1024 * 1024), max_guest_window_bytes);
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const len = try tmp.dir.realPath(std.testing.io, &buffer);
+    const source = try std.fmt.allocPrint(allocator, "{s}/baseline.ndjson", .{buffer[0..len]});
+    const dest = try std.fmt.allocPrint(allocator, "{s}/baseline-copy.ndjson", .{buffer[0..len]});
+    const limited_dest = try std.fmt.allocPrint(allocator, "{s}/limited.ndjson", .{buffer[0..len]});
+    {
+        const file = try std.Io.Dir.createFileAbsolute(std.testing.io, source, .{});
+        defer file.close(std.testing.io);
+        try file.writeStreamingAll(std.testing.io, "123456789");
+    }
+
+    // The public path uses the 1 GiB cap and must accept a small window.
+    try std.testing.expectEqual(@as(u64, 9), try collectWindow(std.testing.io, source, dest));
+    // The same path with a small cap proves the bound refuses before a read
+    // (no gigabyte fixture is needed) and leaves no partial destination.
+    try std.testing.expectError(error.FileTooBig, collectWindowBounded(std.testing.io, source, limited_dest, 8));
+    try std.testing.expectError(error.FileNotFound, std.Io.Dir.accessAbsolute(std.testing.io, limited_dest, .{}));
 }

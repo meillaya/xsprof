@@ -1,0 +1,15 @@
+diff --git a/Makefile b/Makefile
+index ce8d093..9ae69b5 100644
+--- a/Makefile
++++ b/Makefile
+@@ -129,6 +129,10 @@ $(KERNEL_C_BUNDLE):
+ else
+ $(KERNEL_C_BUNDLE): $(KERNEL_BINARY_$(GUESTARCH))
+ 	@echo "Generating $(KERNEL_C_BUNDLE) from $(KERNEL_BINARY_$(GUESTARCH))..."
++ifeq ($(GUESTARCH),x86_64)
++	@# BTF is kept; DWARF is not a loadable segment and only slows this down.
++	$(STRIP) --strip-debug $(KERNEL_BINARY_x86_64)
++endif
+ 	@python3 bin2cbundle.py --os $(OS) -t $(KBUNDLE_TYPE_$(GUESTARCH)) $(KERNEL_BINARY_$(GUESTARCH)) kernel.c
+ endif
+ 

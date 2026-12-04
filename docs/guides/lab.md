@@ -69,6 +69,16 @@ adds `lab/bpf.jsonl` plus `lab/bpf/<id>.{bt,txt,err}` with the program hash,
 attach outcome, exit status, and sizes. A program that fails to attach refuses
 the run; it is never logged as a partial success.
 
+The lab kernel also carries BTF (`/sys/kernel/btf/vmlinux` in the guest), so
+CO-RE field access works: `fixtures/lab/btf-core.scenario.json` runs
+`kprobe:try_to_wake_up { @[str(((struct task_struct *)arg0)->comm)] = count(); }` beside the recorder, and
+`qa/lab_smoke.sh` requires that row to attach with non-empty map output.
+
+BPF LSM is enabled in the kernel (`CONFIG_BPF_LSM`, `bpf` in `CONFIG_LSM`),
+but bpftrace has no LSM probe type (PR #1347 was closed unmerged and issue
+#4182 is open), so `lsm:` probes need a libbpf or bpftool loader and are not
+part of 1.0.
+
 ## A/B on a branch
 
 ```sh
@@ -129,6 +139,18 @@ fallback or a fabricated window:
 - a mutation outside `kernel.sched_*` or `vm.*`, or one that does not verify;
 - a branch smolvm rejects, a child that never becomes ready, mismatched kernels,
   or a `bpf` scenario passed to `lab ab` (the eBPF lane is single-VM).
+
+## Replay a lab window
+
+No new viewer route is needed: a lab window is canonical `xsprof/event/v1`.
+
+```sh
+xsprof ui --replay /tmp/lab/window.ndjson          # or ab/baseline.ndjson
+xsprof why --input /tmp/lab/window.ndjson          # causal report
+```
+
+The existing timeline and reports work unchanged; a dedicated Lab screen waits
+for `ui-spec/v2`.
 
 ## Limits
 
