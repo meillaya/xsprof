@@ -68,7 +68,7 @@ boundary, and every record carries `host_mutation=false`.
 | `incident-result.v1.schema.json` | Incident command result |
 | `incident-summary.v1.schema.json` | Incident bundle summary |
 | `journal.v1.schema.json` | Legacy wrapped journal |
-| `lab-scenario.v1.schema.json` | Lab scenario (VM, workload, capture, allowlisted mutations) |
+| `lab-scenario.v1.schema.json` | Lab scenario (VM, workload, capture, allowlisted mutations, guest bpftrace programs) |
 | `metrics.v1.schema.json` | Metrics, tasks, CPUs, wakeup pairs, ordering |
 | `preflight.v1.schema.json` | Host facts/capability snapshot |
 | `pressure.v1.schema.json` | PSI CPU/memory/IO stall counters |

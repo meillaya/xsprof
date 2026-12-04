@@ -6,6 +6,7 @@
 
 const std = @import("std");
 const json = @import("../core/json.zig");
+const bpf_mod = @import("bpf.zig");
 const scenario_mod = @import("scenario.zig");
 
 const Writer = std.Io.Writer;
@@ -84,6 +85,29 @@ pub fn writeMutations(io: std.Io, allocator: std.mem.Allocator, lab_dir: []const
     try writeAll(io, path, text.written());
 }
 
+/// `lab/bpf.jsonl`: one canonical row per scenario bpftrace program, ordered
+/// by id by the collector. The sha256 is the host's hash of the exact bytes
+/// mounted into the guest, verified against the guest's hash.
+pub fn writeBpf(io: std.Io, allocator: std.mem.Allocator, lab_dir: []const u8, rows: []const bpf_mod.Row) !void {
+    const path = try std.fmt.allocPrint(allocator, "{s}/bpf.jsonl", .{lab_dir});
+    var text = std.Io.Writer.Allocating.init(allocator);
+    defer text.deinit();
+    for (rows) |row| {
+        try json.write(&text.writer, .{ .object = &.{
+            .{ .key = "attached", .value = .{ .boolean = row.attached } },
+            .{ .key = "error", .value = .{ .string = row.err } },
+            .{ .key = "error_bytes", .value = .{ .unsigned = row.error_bytes } },
+            .{ .key = "exit", .value = .{ .integer = row.exit } },
+            .{ .key = "id", .value = .{ .string = row.id } },
+            .{ .key = "output", .value = .{ .string = row.output } },
+            .{ .key = "output_bytes", .value = .{ .unsigned = row.output_bytes } },
+            .{ .key = "sha256", .value = .{ .string = row.sha256 } },
+        } });
+        try text.writer.writeByte('\n');
+    }
+    try writeAll(io, path, text.written());
+}
+
 /// Copy the guest recorder's window out of the shared mount into DIR.
 pub fn collectWindow(io: std.Io, share_window: []const u8, out_window: []const u8) !u64 {
     try std.Io.Dir.copyFileAbsolute(share_window, out_window, io, .{});
@@ -135,5 +159,25 @@ test "guest and mutation documents are canonical" {
             "\"key\":\"kernel.sched_migration_cost_ns\",\"kind\":\"sysctl\"," ++
             "\"restored\":true,\"result\":\"applied\"}\n",
         mutations_text,
+    );
+
+    try writeBpf(io, allocator, root, &.{.{
+        .id = "p1",
+        .sha256 = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+        .attached = true,
+        .early = false,
+        .exit = 0,
+        .output = "bpf/p1.txt",
+        .output_bytes = 16,
+        .err = "bpf/p1.err",
+        .error_bytes = 0,
+    }});
+    const bpf_path = try std.fmt.allocPrint(allocator, "{s}/bpf.jsonl", .{root});
+    const bpf_text = try std.Io.Dir.cwd().readFileAlloc(io, bpf_path, allocator, .limited(4096));
+    try std.testing.expectEqualStrings(
+        "{\"attached\":true,\"error\":\"bpf/p1.err\",\"error_bytes\":0,\"exit\":0," ++
+            "\"id\":\"p1\",\"output\":\"bpf/p1.txt\",\"output_bytes\":16," ++
+            "\"sha256\":\"ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad\"}\n",
+        bpf_text,
     );
 }

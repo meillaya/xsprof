@@ -1,16 +1,21 @@
 //! `xsprof lab run SCENARIO --out DIR`: probe the backend, boot one smolvm
-//! machine, apply the scenario's allowlisted sysctl mutations inside the
-//! guest, record one window through the mounted guest agent, restore every
-//! sysctl, and write the canonical evidence bundle.
+//! machine, apply the scenario's allowlisted sysctl mutations, run its
+//! bpftrace programs beside the recorder, record one window through the
+//! mounted guest agent, restore every sysctl, and write the canonical
+//! evidence bundle.
 //!
 //! Fail-closed: the capability probe runs before anything is created, a
 //! guest without tracefs is a REFUSE (never a stock-kernel capture), and a
-//! refused or failed run never fabricates a window. The VM is deleted on
-//! every path after creation.
+//! refused or failed run never fabricates a window. BPF stays guest-only; a
+//! program that does not attach or exits before the window closes is a REFUSE
+//! that still leaves its verifier/attach error in `lab/bpf.jsonl`. The VM is
+//! deleted on every path after creation.
 
 const std = @import("std");
 const backend = @import("backend.zig");
+const bpf_mod = @import("bpf.zig");
 const evidence = @import("evidence.zig");
+const markers_mod = @import("markers.zig");
 const scenario_mod = @import("scenario.zig");
 const smolvm = @import("smolvm.zig");
 const incident_bundle = @import("../incident/bundle.zig");
@@ -28,6 +33,7 @@ pub const Summary = struct {
     vm: []const u8,
     kernel: []const u8,
     mutations: usize,
+    bpf: usize,
     events: usize,
     window_bytes: u64,
     trace_events: usize,
@@ -142,6 +148,7 @@ fn buildScript(allocator: std.mem.Allocator, scenario: scenario_mod.Scenario) ![
         \\printf 'XSPROF perf_event_paranoid=%s\n' "$(cat /proc/sys/kernel/perf_event_paranoid 2>/dev/null || echo -1)"
         \\
     );
+    try bpf_mod.appendSetup(allocator, w, scenario.bpf);
     for (scenario.mutations, 0..) |mutation, index| {
         const path = try sysctlPath(allocator, mutation.key);
         try w.print("before{d}=$(cat {s})\n", .{ index, path });
@@ -153,7 +160,28 @@ fn buildScript(allocator: std.mem.Allocator, scenario: scenario_mod.Scenario) ![
         const path = try sysctlPath(allocator, mutation.key);
         try w.print("  printf '%s\\n' \"$before{d}\" > {s}\n", .{ index, path });
     }
-    try w.writeAll("}\ntrap restore_all EXIT\n");
+    if (scenario.bpf.len == 0) {
+        try w.writeAll("}\ntrap restore_all EXIT\n");
+    } else {
+        // The trap kills any bpftrace child that is still alive and restores
+        // every sysctl; `|| true` keeps a failed restore from masking the
+        // original refusal. Normal runs have already stopped and waited for
+        // every program before this trap runs.
+        try w.writeAll(
+            \\}
+            \\bpf_kill_all() {
+            \\  [ -n "$bpf_alive" ] || return 0
+            \\  for _bpf_pid in $bpf_alive; do kill -KILL "$_bpf_pid" 2>/dev/null || true; done
+            \\  bpf_alive=
+            \\}
+            \\cleanup() {
+            \\  bpf_kill_all || true
+            \\  restore_all || true
+            \\}
+            \\trap cleanup EXIT
+            \\
+        );
+    }
     for (scenario.mutations, 0..) |mutation, index| {
         const path = try sysctlPath(allocator, mutation.key);
         try w.print("printf 'XSPROF before{d}=%s\\n' \"$before{d}\"\n", .{ index, index });
@@ -162,6 +190,8 @@ fn buildScript(allocator: std.mem.Allocator, scenario: scenario_mod.Scenario) ![
         try w.print("printf 'XSPROF after{d}=%s\\n' \"$after{d}\"\n", .{ index, index });
         try w.print("[ \"$after{d}\" = '{s}' ] || {{ echo \"XSPROF-FAIL mutation{d}\" >&2; exit 42; }}\n", .{ index, mutation.value, index });
     }
+    try bpf_mod.appendStart(w, scenario.bpf);
+    if (scenario.bpf.len != 0) try w.writeAll("if [ \"$bpf_abort\" -eq 0 ]; then\n");
     try w.print("if ! /share/xsprof-guest record --duration {d} --output /share/window.ndjson", .{scenario.seconds});
     if (hasTracepoint(scenario, "sched/sched_wakeup")) try w.writeAll(" --wakeups");
     if (hasTracepoint(scenario, "sched/sched_migrate_task")) try w.writeAll(" --migrations");
@@ -172,6 +202,8 @@ fn buildScript(allocator: std.mem.Allocator, scenario: scenario_mod.Scenario) ![
         \\fi
         \\
     );
+    if (scenario.bpf.len != 0) try w.writeAll("fi\n");
+    try bpf_mod.appendStop(w, scenario.bpf);
     for (scenario.mutations, 0..) |mutation, index| {
         const path = try sysctlPath(allocator, mutation.key);
         try w.print("printf '%s\\n' \"$before{d}\" > {s}\n", .{ index, path });
@@ -182,35 +214,6 @@ fn buildScript(allocator: std.mem.Allocator, scenario: scenario_mod.Scenario) ![
     try w.writeAll("echo XSPROF-OK\n");
     return text.toOwnedSlice();
 }
-
-const Markers = struct {
-    map: std.StringHashMap([]const u8),
-
-    fn parse(allocator: std.mem.Allocator, stdout: []const u8) !Markers {
-        var markers = Markers{ .map = std.StringHashMap([]const u8).init(allocator) };
-        var lines = std.mem.splitScalar(u8, stdout, '\n');
-        while (lines.next()) |line| {
-            const trimmed = std.mem.trimEnd(u8, line, "\r");
-            if (std.mem.eql(u8, trimmed, "XSPROF-OK")) {
-                try markers.map.put("ok", "true");
-                continue;
-            }
-            if (!std.mem.startsWith(u8, trimmed, "XSPROF ")) continue;
-            const body = trimmed["XSPROF ".len..];
-            if (std.mem.eql(u8, body, "OK")) {
-                try markers.map.put("ok", "true");
-                continue;
-            }
-            const at = std.mem.indexOfScalar(u8, body, '=') orelse continue;
-            try markers.map.put(body[0..at], body[at + 1 ..]);
-        }
-        return markers;
-    }
-
-    fn get(self: *const Markers, key: []const u8) ?[]const u8 {
-        return self.map.get(key);
-    }
-};
 
 fn reasonForExit(term: std.process.Child.Term, stderr: []const u8, stdout: []const u8) []const u8 {
     const code = switch (term) {
@@ -223,6 +226,8 @@ fn reasonForExit(term: std.process.Child.Term, stderr: []const u8, stdout: []con
         42 => if (detail.len != 0) detail else "a sysctl mutation did not take effect in the guest",
         43 => if (detail.len != 0) detail else "the guest recorder failed; no window was captured",
         44 => if (detail.len != 0) detail else "a sysctl was not restored in the guest",
+        45 => if (detail.len != 0) detail else "bpftrace is unavailable in the guest and apk could not install it",
+        46 => if (detail.len != 0) detail else "a bpftrace program did not attach in the guest",
         else => if (detail.len != 0) detail else "the guest command failed",
     };
 }
@@ -272,6 +277,26 @@ fn cleanup(io: std.Io, allocator: std.mem.Allocator, machine: *const smolvm.Mach
         var out = outcome;
         out.deinit(allocator);
     } else |_| {}
+}
+
+/// Best-effort bpftrace evidence after a guest exit 45/46. A missing marker
+/// means the lane never reached its stop phase, so nothing is written here and
+/// the caller keeps the guest's own refusal reason. Returns the collector's
+/// refined refusal when it could prove one.
+fn bpfFailureEvidence(
+    io: std.Io,
+    allocator: std.mem.Allocator,
+    scenario: scenario_mod.Scenario,
+    share_dir: []const u8,
+    lab_dir: []const u8,
+    stdout: []const u8,
+) !?[]const u8 {
+    var markers = markers_mod.Markers.parse(allocator, stdout) catch return null;
+    defer markers.deinit();
+    const collected = bpf_mod.collect(io, allocator, lab_dir, share_dir, scenario.bpf, &markers) catch return null;
+    try evidence.writeScenario(io, allocator, lab_dir, scenario);
+    try evidence.writeBpf(io, allocator, lab_dir, collected.rows);
+    return collected.failure;
 }
 
 fn stopArgv(allocator: std.mem.Allocator, machine: *const smolvm.Machine) ![]const []const u8 {
@@ -377,11 +402,22 @@ pub fn run(io: std.Io, allocator: std.mem.Allocator, env: state_paths.Env, opts:
     };
     defer outcome.deinit(allocator);
     if (!outcome.success()) {
-        return .{ .refused = try allocator.dupe(u8, reasonForExit(outcome.term, outcome.stderr, outcome.stdout)) };
+        const code: ?u8 = switch (outcome.term) {
+            .exited => |value| value,
+            else => null,
+        };
+        var reason = reasonForExit(outcome.term, outcome.stderr, outcome.stdout);
+        if (scenario.bpf.len != 0 and (code == bpf_mod.setup_exit or code == bpf_mod.program_exit)) {
+            if (try bpfFailureEvidence(io, allocator, scenario, share_dir, lab_dir, outcome.stdout)) |refined| {
+                reason = refined;
+            }
+        }
+        return .{ .refused = try allocator.dupe(u8, reason) };
     }
 
-    var markers = try Markers.parse(allocator, outcome.stdout);
-    defer markers.map.deinit();
+    try evidence.writeScenario(io, allocator, lab_dir, scenario);
+    var markers = try markers_mod.Markers.parse(allocator, outcome.stdout);
+    defer markers.deinit();
     if (markers.get("ok") == null) return refusedText(allocator, "the guest did not report success", .{});
     const kernel = markers.get("kernel") orelse return refusedText(allocator, "the guest did not report its kernel", .{});
     const perf_text = markers.get("perf_event_paranoid") orelse return refusedText(allocator, "the guest did not report perf_event_paranoid", .{});
@@ -413,6 +449,20 @@ pub fn run(io: std.Io, allocator: std.mem.Allocator, env: state_paths.Env, opts:
     if (!all_applied) return refusedText(allocator, "a sysctl mutation did not take effect in the guest", .{});
     if (!all_restored) return refusedText(allocator, "a sysctl was not restored in the guest", .{});
 
+    var bpf_count: usize = 0;
+    if (scenario.bpf.len != 0) {
+        const collected = bpf_mod.collect(io, allocator, lab_dir, share_dir, scenario.bpf, &markers) catch |err| {
+            return refusedText(allocator, "cannot collect the guest bpftrace evidence: {s}", .{@errorName(err)});
+        };
+        try evidence.writeBpf(io, allocator, lab_dir, collected.rows);
+        bpf_count = collected.rows.len;
+        if (collected.failure) |reason| {
+            created = false;
+            cleanup(io, allocator, &machine, child_env);
+            return .{ .refused = try allocator.dupe(u8, reason) };
+        }
+    }
+
     const share_window = try join(allocator, share_dir, "window.ndjson");
     const out_window = try join(allocator, out, "window.ndjson");
     const window_bytes = evidence.collectWindow(io, share_window, out_window) catch |err| switch (err) {
@@ -421,7 +471,6 @@ pub fn run(io: std.Io, allocator: std.mem.Allocator, env: state_paths.Env, opts:
     };
     if (window_bytes == 0) return refusedText(allocator, "the guest recorder produced an empty window", .{});
 
-    try evidence.writeScenario(io, allocator, lab_dir, scenario);
     try evidence.writeGuest(io, allocator, lab_dir, .{
         .image = scenario.image,
         .kernel = kernel,
@@ -449,6 +498,7 @@ pub fn run(io: std.Io, allocator: std.mem.Allocator, env: state_paths.Env, opts:
         .vm = name,
         .kernel = try allocator.dupe(u8, kernel),
         .mutations = scenario.mutations.len,
+        .bpf = bpf_count,
         .events = bundle.events,
         .window_bytes = window_bytes,
         .trace_events = bundle.trace_events,
@@ -521,16 +571,6 @@ test "createDirs makes nested absolute paths" {
     try std.Io.Dir.accessAbsolute(std.testing.io, nested, .{});
 }
 
-test "marker parser accepts the XSPROF-OK sentinel" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena.deinit();
-    const allocator = arena.allocator();
-    var markers = try Markers.parse(allocator, "XSPROF kernel=6.18.60\nXSPROF-OK\n");
-    defer markers.map.deinit();
-    try std.testing.expectEqualStrings("6.18.60", markers.get("kernel").?);
-    try std.testing.expect(markers.get("ok") != null);
-}
-
 test "guest script keeps the restore trap quoting intact" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
@@ -549,4 +589,200 @@ test "guest script keeps the restore trap quoting intact" {
     try std.testing.expect(std.mem.indexOf(u8, script, "printf '%s\\n' \"$before0\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, script, "trap 'printf") == null);
     try std.testing.expect(std.mem.indexOf(u8, script, "echo XSPROF-OK") != null);
+}
+
+test "guest script guards the recorder and stops every bpftrace program" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    const fixture = try std.Io.Dir.cwd().readFileAlloc(
+        std.testing.io,
+        "fixtures/lab/bpf-sched.scenario.json",
+        allocator,
+        .limited(scenario_mod.max_scenario_bytes),
+    );
+    var diag: scenario_mod.Diag = .{};
+    var scenario = try scenario_mod.parse(allocator, fixture, &diag);
+    defer scenario.deinit();
+    const script = try buildScript(allocator, scenario);
+
+    const setup = std.mem.indexOf(u8, script, "cat > /tmp/bpf-p1.bt").?;
+    const trap_at = std.mem.indexOf(u8, script, "trap cleanup EXIT").?;
+    const start = std.mem.indexOf(u8, script, "exec bpftrace -q /tmp/bpf-p1.bt").?;
+    const record = std.mem.indexOf(u8, script, "xsprof-guest record").?;
+    const stop = std.mem.indexOf(u8, script, "kill -INT \"$bpf_pid0\"").?;
+    try std.testing.expect(setup < trap_at);
+    try std.testing.expect(trap_at < start);
+    try std.testing.expect(start < record);
+    try std.testing.expect(record < stop);
+    try std.testing.expect(std.mem.indexOf(u8, script, "trap restore_all EXIT") == null);
+    try std.testing.expect(std.mem.indexOf(u8, script, "if [ \"$bpf_abort\" -eq 0 ]; then\nif ! /share/xsprof-guest record") != null);
+    try std.testing.expect(std.mem.indexOf(u8, script, "if wait \"$bpf_pid1\"; then") != null);
+    try std.testing.expect(std.mem.indexOf(u8, script, "exit 46") != null);
+}
+
+test "generated bpf guest script parses as POSIX shell" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    const fixture = try std.Io.Dir.cwd().readFileAlloc(
+        std.testing.io,
+        "fixtures/lab/bpf-sched.scenario.json",
+        allocator,
+        .limited(scenario_mod.max_scenario_bytes),
+    );
+    var diag: scenario_mod.Diag = .{};
+    var scenario = try scenario_mod.parse(allocator, fixture, &diag);
+    defer scenario.deinit();
+    const script = try buildScript(allocator, scenario);
+    var outcome = try std.process.run(allocator, std.testing.io, .{
+        .argv = &.{ "sh", "-n", "-c", script },
+        .stdout_limit = .limited(4096),
+        .stderr_limit = .limited(4096),
+    });
+    defer allocator.free(outcome.stdout);
+    defer allocator.free(outcome.stderr);
+    try std.testing.expect(outcome.term.success());
+}
+
+test "bpf scenario refuses before creating the output directory without KVM" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    const root = try tmpRoot(allocator, &tmp);
+    const out = try std.fmt.allocPrint(allocator, "{s}/run", .{root});
+    const missing_kvm = try std.fmt.allocPrint(allocator, "{s}/kvm-missing", .{root});
+    const map = try allocator.create(std.process.Environ.Map);
+    map.* = std.process.Environ.Map.init(allocator);
+    try map.put("PATH", "");
+    const result = try run(std.testing.io, allocator, state_paths.Env.fromMap(map), .{
+        .scenario_path = "fixtures/lab/bpf-sched.scenario.json",
+        .out = out,
+        .probe_options = .{ .kvm_path = missing_kvm },
+    });
+    try std.testing.expect(std.meta.activeTag(result) == .refused);
+    try std.testing.expect(std.mem.indexOf(u8, result.refused, "KVM") != null);
+    try std.testing.expectError(error.FileNotFound, std.Io.Dir.accessAbsolute(std.testing.io, out, .{}));
+}
+
+test "run completes against a fake smolvm and writes canonical bpf evidence" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    const root = try tmpRoot(allocator, &tmp);
+    const io = std.testing.io;
+
+    const kvm = try std.fmt.allocPrint(allocator, "{s}/kvm", .{root});
+    const kernel = try std.fmt.allocPrint(allocator, "{s}/libkrunfw.so.5.5.0", .{root});
+    const guest = try std.fmt.allocPrint(allocator, "{s}/xsprof-guest", .{root});
+    for ([_][]const u8{ kvm, kernel, guest }) |path| {
+        const file = try std.Io.Dir.createFileAbsolute(io, path, .{});
+        file.close(io);
+    }
+    {
+        const file = try std.Io.Dir.openFileAbsolute(io, guest, .{});
+        defer file.close(io);
+        try file.setPermissions(io, std.Io.File.Permissions.fromMode(0o755));
+    }
+
+    const fixture = try std.Io.Dir.cwd().readFileAlloc(io, "fixtures/lab/bpf-sched.scenario.json", allocator, .limited(scenario_mod.max_scenario_bytes));
+    var diag: scenario_mod.Diag = .{};
+    var scenario = try scenario_mod.parse(allocator, fixture, &diag);
+    defer scenario.deinit();
+    const p1_sha = bpf_mod.sha256Hex(scenario.bpf[0].program);
+    const p2_sha = bpf_mod.sha256Hex(scenario.bpf[1].program);
+
+    const fake_smolvm = try std.fmt.allocPrint(allocator, "{s}/smolvm", .{root});
+    var fake = std.Io.Writer.Allocating.init(allocator);
+    defer fake.deinit();
+    try fake.writer.writeAll(
+        \\#!/bin/sh
+        \\if [ "$1" = "--version" ]; then echo "smolvm 1.38.3"; exit 0; fi
+        \\state=$2
+        \\cmd=$4
+        \\case "$cmd" in
+        \\  create)
+        \\    for arg in "$@"; do
+        \\      case "$arg" in
+        \\        *:/share) share=${arg%:/share} ;;
+        \\      esac
+        \\    done
+        \\    printf '%s' "$share" > "$state/share"
+        \\    ;;
+        \\  start) ;;
+        \\  exec)
+        \\    share=$(cat "$state/share")
+        \\    mkdir -p "$share/bpf"
+        \\    cp fixtures/real/scheduler-mix.ndjson "$share/window.ndjson"
+        \\    printf 'tracepoint-map\n' > "$share/bpf/p1.txt"
+        \\    : > "$share/bpf/p1.err"
+        \\    printf 'kprobe-map\n' > "$share/bpf/p2.txt"
+        \\    : > "$share/bpf/p2.err"
+        \\    printf 'XSPROF kernel=6.18.60\nXSPROF perf_event_paranoid=2\n'
+        \\    printf 'XSPROF before0=1000000\nXSPROF after0=500000\nXSPROF restored0=1000000\n'
+        \\
+    );
+    try fake.writer.print("printf 'XSPROF bpf0_sha={s}\\n'\n", .{p1_sha[0..]});
+    try fake.writer.print("printf 'XSPROF bpf1_sha={s}\\n'\n", .{p2_sha[0..]});
+    try fake.writer.writeAll(
+        \\printf 'XSPROF bpf0_attached=1\nXSPROF bpf0_early=0\nXSPROF bpf0_exit=0\nXSPROF bpf0_killed=0\n'
+        \\printf 'XSPROF bpf1_attached=1\nXSPROF bpf1_early=0\nXSPROF bpf1_exit=0\nXSPROF bpf1_killed=0\n'
+        \\printf 'XSPROF-OK\n'
+        \\    ;;
+        \\  stop|delete) ;;
+        \\esac
+        \\exit 0
+        \\
+    );
+    {
+        const file = try std.Io.Dir.createFileAbsolute(io, fake_smolvm, .{});
+        defer file.close(io);
+        try file.writeStreamingAll(io, fake.written());
+        try file.setPermissions(io, std.Io.File.Permissions.fromMode(0o755));
+    }
+
+    const map = try allocator.create(std.process.Environ.Map);
+    map.* = std.process.Environ.Map.init(allocator);
+    const host_path = std.process.Environ.getPosix(std.testing.environ, "PATH") orelse "/usr/bin:/bin";
+    try map.put("PATH", host_path);
+    try map.put("XSPROF_SMOLVM", fake_smolvm);
+    try map.put("XSPROF_LAB_KERNEL_LIB", kernel);
+    try map.put("XSPROF_LAB_GUEST_BIN", guest);
+
+    const out = try std.fmt.allocPrint(allocator, "{s}/run", .{root});
+    const result = try run(io, allocator, state_paths.Env.fromMap(map), .{
+        .scenario_path = "fixtures/lab/bpf-sched.scenario.json",
+        .out = out,
+        .probe_options = .{ .kvm_path = kvm },
+    });
+    const summary = switch (result) {
+        .ok => |ok| ok,
+        .refused => |reason| {
+            std.debug.print("fake run refused: {s}\n", .{reason});
+            return error.TestUnexpectedResult;
+        },
+    };
+    try std.testing.expectEqual(@as(usize, 1), summary.mutations);
+    try std.testing.expectEqual(@as(usize, 2), summary.bpf);
+    try std.testing.expect(summary.events > 0);
+
+    const bpf_path = try std.fmt.allocPrint(allocator, "{s}/lab/bpf.jsonl", .{out});
+    const bpf_text = try std.Io.Dir.cwd().readFileAlloc(io, bpf_path, allocator, .limited(8192));
+    const expected = try std.fmt.allocPrint(
+        allocator,
+        "{{\"attached\":true,\"error\":\"bpf/p1.err\",\"error_bytes\":0,\"exit\":0,\"id\":\"p1\"," ++
+            "\"output\":\"bpf/p1.txt\",\"output_bytes\":15,\"sha256\":\"{s}\"}}\n" ++
+            "{{\"attached\":true,\"error\":\"bpf/p2.err\",\"error_bytes\":0,\"exit\":0,\"id\":\"p2\"," ++
+            "\"output\":\"bpf/p2.txt\",\"output_bytes\":11,\"sha256\":\"{s}\"}}\n",
+        .{ p1_sha[0..], p2_sha[0..] },
+    );
+    try std.testing.expectEqualStrings(expected, bpf_text);
+    for ([_][]const u8{ "window.ndjson", "summary.json", "report.html", "trace.json", "lab/guest.json", "lab/mutations.jsonl", "lab/bpf/p1.bt", "lab/bpf/p2.bt", "lab/bpf/p1.txt", "lab/bpf/p2.err" }) |name| {
+        const evidence_path = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ out, name });
+        try std.Io.Dir.accessAbsolute(io, evidence_path, .{});
+    }
 }

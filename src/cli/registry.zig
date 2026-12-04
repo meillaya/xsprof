@@ -395,10 +395,11 @@ pub const commands = [_]Command{
         .usage =
         \\xsprof lab run SCENARIO --out DIR
         \\Boot the smolvm VM with the pinned lab kernel, apply the scenario's
-        \\allowlisted sysctl mutation inside the guest, record one window,
-        \\restore the sysctl, and write the incident bundle plus lab evidence.
-        \\Refuses without /dev/kvm, smolvm 1.38.x, the lab kernel, or the guest
-        \\agent. XSPROF_SMOLVM, XSPROF_LAB_KERNEL_LIB, XSPROF_LAB_GUEST_BIN.
+        \\allowlisted sysctl mutation and bpftrace programs inside the guest,
+        \\record one window, restore the sysctl, and write the incident bundle
+        \\plus lab evidence. Refuses without /dev/kvm, smolvm 1.38.x, the lab
+        \\kernel, or the guest agent. XSPROF_SMOLVM, XSPROF_LAB_KERNEL_LIB,
+        \\XSPROF_LAB_GUEST_BIN.
         \\
         ,
         .handler = .lab,

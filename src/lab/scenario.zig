@@ -1,10 +1,11 @@
 //! `xsprof/lab-scenario/v1`: the bounded scenario file of lab mode.
 //!
 //! Parsing happens once at the boundary. Sizes, types, field names, and the
-//! mutation allowlist are checked here, with a one-line diagnostic for every
-//! rejection; unknown fields fail closed. The canonical writer emits the
-//! same document byte-stably (keys ascending, compact separators) so
-//! `lab/scenario.json` in the evidence bundle is reproducible from the input.
+//! mutation allowlist are checked here, plus the optional guest bpftrace
+//! programs, with a one-line diagnostic for every rejection; unknown fields
+//! fail closed. The canonical writer emits the same document byte-stably
+//! (keys ascending, compact separators) so `lab/scenario.json` in the
+//! evidence bundle is reproducible from the input.
 
 const std = @import("std");
 const json = @import("../core/json.zig");
@@ -27,6 +28,9 @@ pub const max_mutations = 16;
 pub const max_mutation_id_len = 64;
 pub const max_sysctl_key_len = 128;
 pub const max_sysctl_value_len = 32;
+pub const max_bpf_programs = 8;
+pub const max_bpf_id_len = 64;
+pub const max_bpf_program_bytes = 8192;
 pub const max_assert_entries = 16;
 pub const max_assert_key_len = 64;
 
@@ -50,6 +54,11 @@ pub const Mutation = struct {
     value: []const u8,
 };
 
+pub const BpfProgram = struct {
+    id: []const u8,
+    program: []const u8,
+};
+
 pub const AssertMax = struct {
     key: []const u8,
     value: i64,
@@ -64,6 +73,9 @@ pub const Scenario = struct {
     seconds: u32,
     tracepoints: []const []const u8,
     mutations: []const Mutation,
+    /// Guest-only bpftrace programs. Empty is the M0 shape and is omitted
+    /// from the canonical document, so existing scenarios keep their bytes.
+    bpf: []const BpfProgram,
     assert_max: []const AssertMax,
 
     pub fn deinit(self: *Scenario) void {
@@ -206,7 +218,7 @@ pub fn parse(allocator: std.mem.Allocator, text: []const u8, diag: *Diag) Error!
         return fail(diag, "scenario is not valid JSON", .{});
     };
     const root = try expectObject(parsed, "scenario", diag);
-    try checkFields(root, &.{ "assert", "capture", "mutations", "schema", "vm", "workload" }, "scenario", diag);
+    try checkFields(root, &.{ "assert", "bpf", "capture", "mutations", "schema", "vm", "workload" }, "scenario", diag);
 
     const schema = try stringOf(try field(parsed, "schema", diag), "schema", diag);
     if (!std.mem.eql(u8, schema, schema_version)) return fail(diag, "schema must be \"{s}\"", .{schema_version});
@@ -237,6 +249,40 @@ pub fn parse(allocator: std.mem.Allocator, text: []const u8, diag: *Diag) Error!
         if (!isSupportedTracepoint(tracepoint)) {
             return fail(diag, "capture.tracepoints[{d}] \"{s}\" is not an M0 sched tracepoint", .{ index, tracepoint });
         }
+    }
+
+    var bpf: []const BpfProgram = &.{};
+    if (root.get("bpf")) |bpf_value| {
+        const bpf_array = switch (bpf_value) {
+            .array => |items| items,
+            else => return fail(diag, "bpf must be an array", .{}),
+        };
+        if (bpf_array.items.len == 0 or bpf_array.items.len > max_bpf_programs) {
+            return fail(diag, "bpf has {d} entries (1..{d})", .{ bpf_array.items.len, max_bpf_programs });
+        }
+        const programs = try arena.allocator().alloc(BpfProgram, bpf_array.items.len);
+        for (bpf_array.items, 0..) |item, index| {
+            const program_object = try expectObject(item, "bpf program", diag);
+            try checkFields(program_object, &.{ "id", "program" }, "bpf program", diag);
+            const id = try stringOf(try field(item, "id", diag), "bpf.id", diag);
+            if (!isIdentifier(id) or id.len > max_bpf_id_len) {
+                return fail(diag, "bpf[{d}].id is not a 1..{d} identifier", .{ index, max_bpf_id_len });
+            }
+            for (programs[0..index]) |earlier| {
+                if (std.mem.eql(u8, earlier.id, id)) return fail(diag, "duplicate bpf id \"{s}\"", .{id});
+            }
+            const program = try stringOf(try field(item, "program", diag), "bpf.program", diag);
+            if (program.len == 0 or program.len > max_bpf_program_bytes) {
+                return fail(diag, "bpf[{s}].program is {d} bytes (1..{d})", .{ id, program.len, max_bpf_program_bytes });
+            }
+            // A NUL cannot ride a shell heredoc or a text file; reject it at
+            // the boundary instead of producing a truncated program.
+            if (std.mem.indexOfScalar(u8, program, 0) != null) {
+                return fail(diag, "bpf[{s}].program contains a NUL byte", .{id});
+            }
+            programs[index] = .{ .id = id, .program = program };
+        }
+        bpf = programs;
     }
 
     const mutations_value = try field(parsed, "mutations", diag);
@@ -302,6 +348,7 @@ pub fn parse(allocator: std.mem.Allocator, text: []const u8, diag: *Diag) Error!
         .seconds = @intCast(seconds_i),
         .tracepoints = tracepoints,
         .mutations = mutations,
+        .bpf = bpf,
         .assert_max = assert_slice,
     };
 }
@@ -328,7 +375,16 @@ pub fn writeCanonical(w: *Writer, scenario: Scenario) Writer.Error!void {
     for (scenario.argv, 0..) |arg, index| {
         argv_values[index] = .{ .string = arg };
     }
-    var top: [6]json.Entry = undefined;
+    var bpf_values: [max_bpf_programs]json.Value = undefined;
+    var bpf_entries: [max_bpf_programs][2]json.Entry = undefined;
+    for (scenario.bpf, 0..) |program, index| {
+        bpf_entries[index] = .{
+            .{ .key = "id", .value = .{ .string = program.id } },
+            .{ .key = "program", .value = .{ .string = program.program } },
+        };
+        bpf_values[index] = .{ .object = &bpf_entries[index] };
+    }
+    var top: [7]json.Entry = undefined;
     var n: usize = 0;
     if (scenario.assert_max.len != 0) {
         // The canonical form keeps assert.max as a plain object of numbers.
@@ -339,6 +395,10 @@ pub fn writeCanonical(w: *Writer, scenario: Scenario) Writer.Error!void {
         top[n] = .{ .key = "assert", .value = .{ .object = &[_]json.Entry{
             .{ .key = "max", .value = .{ .object = assert_object[0..scenario.assert_max.len] } },
         } } };
+        n += 1;
+    }
+    if (scenario.bpf.len != 0) {
+        top[n] = .{ .key = "bpf", .value = .{ .array = bpf_values[0..scenario.bpf.len] } };
         n += 1;
     }
     const capture_entry = [_]json.Entry{
@@ -441,4 +501,99 @@ test "assert max canonicalizes sorted and typed" {
     var w = Writer.fixed(&buffer);
     try writeCanonical(&w, scenario);
     try std.testing.expect(std.mem.startsWith(u8, w.buffered(), "{\"assert\":{\"max\":{\"cpu.usage\":90,\"offcpu.p95_us\":5000}},"));
+}
+
+test "bpf fixture parses and canonical bytes round-trip" {
+    const fixture = try std.Io.Dir.cwd().readFileAlloc(
+        std.testing.io,
+        "fixtures/lab/bpf-sched.scenario.json",
+        std.testing.allocator,
+        .limited(max_scenario_bytes),
+    );
+    defer std.testing.allocator.free(fixture);
+    var diag: Diag = .{};
+    var scenario = try parse(std.testing.allocator, fixture, &diag);
+    defer scenario.deinit();
+    try std.testing.expectEqual(@as(usize, 2), scenario.bpf.len);
+    try std.testing.expectEqualStrings("p1", scenario.bpf[0].id);
+    try std.testing.expectEqualStrings("tracepoint:sched:sched_switch { @[comm] = count(); }\n", scenario.bpf[0].program);
+    try std.testing.expectEqualStrings("p2", scenario.bpf[1].id);
+    try std.testing.expectEqualStrings("kprobe:try_to_wake_up { @[comm] = count(); }\n", scenario.bpf[1].program);
+    try std.testing.expectEqual(@as(usize, 1), scenario.mutations.len);
+    var buffer: [max_scenario_bytes + 128]u8 = undefined;
+    var w = Writer.fixed(&buffer);
+    try writeCanonical(&w, scenario);
+    try std.testing.expectEqualStrings(fixture, w.buffered());
+}
+
+test "bpf section bounds, ids, and fields are rejected" {
+    var diag: Diag = .{};
+    const template = "{{\"bpf\":[{s}],\"capture\":{{\"tracepoints\":[\"sched/sched_switch\"]}},\"mutations\":[{{\"id\":\"m1\",\"key\":\"vm.swappiness\",\"kind\":\"sysctl\",\"value\":\"1\"}}],\"schema\":\"xsprof/lab-scenario/v1\",\"vm\":{{\"cpus\":1,\"image\":\"alpine\",\"memory_mib\":128}},\"workload\":{{\"argv\":[],\"seconds\":1}}}}";
+
+    const duplicate = try std.fmt.allocPrint(std.testing.allocator, template, .{
+        "{\"id\":\"p1\",\"program\":\"BEGIN {}\"},{\"id\":\"p1\",\"program\":\"END {}\"}",
+    });
+    defer std.testing.allocator.free(duplicate);
+    try std.testing.expectError(error.InvalidScenario, parse(std.testing.allocator, duplicate, &diag));
+    try std.testing.expect(std.mem.indexOf(u8, diag.message(), "duplicate bpf id") != null);
+
+    const empty = try std.fmt.allocPrint(std.testing.allocator, template, .{""});
+    defer std.testing.allocator.free(empty);
+    try std.testing.expectError(error.InvalidScenario, parse(std.testing.allocator, empty, &diag));
+    try std.testing.expect(std.mem.indexOf(u8, diag.message(), "bpf has 0 entries") != null);
+
+    const empty_program = try std.fmt.allocPrint(std.testing.allocator, template, .{
+        "{\"id\":\"p1\",\"program\":\"\"}",
+    });
+    defer std.testing.allocator.free(empty_program);
+    try std.testing.expectError(error.InvalidScenario, parse(std.testing.allocator, empty_program, &diag));
+    try std.testing.expect(std.mem.indexOf(u8, diag.message(), "program is 0 bytes") != null);
+
+    const extra_field = try std.fmt.allocPrint(std.testing.allocator, template, .{
+        "{\"id\":\"p1\",\"program\":\"BEGIN {}\",\"attach\":\"x\"}",
+    });
+    defer std.testing.allocator.free(extra_field);
+    try std.testing.expectError(error.InvalidScenario, parse(std.testing.allocator, extra_field, &diag));
+    try std.testing.expect(std.mem.indexOf(u8, diag.message(), "unknown field \"attach\"") != null);
+
+    const bad_id = try std.fmt.allocPrint(std.testing.allocator, template, .{
+        "{\"id\":\"../p1\",\"program\":\"BEGIN {}\"}",
+    });
+    defer std.testing.allocator.free(bad_id);
+    try std.testing.expectError(error.InvalidScenario, parse(std.testing.allocator, bad_id, &diag));
+    try std.testing.expect(std.mem.indexOf(u8, diag.message(), "identifier") != null);
+
+    const nul = try std.fmt.allocPrint(std.testing.allocator, template, .{
+        "{\"id\":\"p1\",\"program\":\"BEGIN {\\u0000}\"}",
+    });
+    defer std.testing.allocator.free(nul);
+    try std.testing.expectError(error.InvalidScenario, parse(std.testing.allocator, nul, &diag));
+    try std.testing.expect(std.mem.indexOf(u8, diag.message(), "NUL") != null);
+}
+
+test "bpf program count and size caps are enforced" {
+    var diag: Diag = .{};
+    const template = "{{\"bpf\":[{s}],\"capture\":{{\"tracepoints\":[\"sched/sched_switch\"]}},\"mutations\":[{{\"id\":\"m1\",\"key\":\"vm.swappiness\",\"kind\":\"sysctl\",\"value\":\"1\"}}],\"schema\":\"xsprof/lab-scenario/v1\",\"vm\":{{\"cpus\":1,\"image\":\"alpine\",\"memory_mib\":128}},\"workload\":{{\"argv\":[],\"seconds\":1}}}}";
+
+    var many = std.ArrayList(u8).empty;
+    defer many.deinit(std.testing.allocator);
+    for (0..max_bpf_programs + 1) |index| {
+        if (index != 0) try many.append(std.testing.allocator, ',');
+        var entry: [64]u8 = undefined;
+        try many.appendSlice(std.testing.allocator, try std.fmt.bufPrint(&entry, "{{\"id\":\"p{d}\",\"program\":\"BEGIN {{}}\"}}", .{index}));
+    }
+    const nine = try std.fmt.allocPrint(std.testing.allocator, template, .{many.items});
+    defer std.testing.allocator.free(nine);
+    try std.testing.expectError(error.InvalidScenario, parse(std.testing.allocator, nine, &diag));
+    try std.testing.expect(std.mem.indexOf(u8, diag.message(), "bpf has 9 entries") != null);
+
+    const oversized_program = try std.testing.allocator.alloc(u8, max_bpf_program_bytes + 1);
+    defer std.testing.allocator.free(oversized_program);
+    @memset(oversized_program, 'a');
+    const oversized_entry = try std.fmt.allocPrint(std.testing.allocator, "{{\"id\":\"p1\",\"program\":\"{s}\"}}", .{oversized_program});
+    defer std.testing.allocator.free(oversized_entry);
+    const oversized = try std.fmt.allocPrint(std.testing.allocator, template, .{oversized_entry});
+    defer std.testing.allocator.free(oversized);
+    try std.testing.expectError(error.InvalidScenario, parse(std.testing.allocator, oversized, &diag));
+    try std.testing.expect(std.mem.indexOf(u8, diag.message(), "8193 bytes") != null);
 }

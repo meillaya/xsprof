@@ -22,11 +22,15 @@ pub const usage =
     \\  DIR/lab/scenario.json      canonical scenario
     \\  DIR/lab/guest.json         kernel, tracefs proof, perf_event_paranoid
     \\  DIR/lab/mutations.jsonl    before/after/restored ledger
+    \\  DIR/lab/bpf.jsonl          bpftrace programs: attach, exit, bytes, sha256
+    \\  DIR/lab/bpf/<id>.{bt,txt,err}  program, output, error log
     \\
     \\Environment: XSPROF_SMOLVM, XSPROF_LAB_KERNEL_LIB, XSPROF_LAB_GUEST_BIN.
     \\Refuses (exit 1) without /dev/kvm, smolvm 1.38.x, the lab kernel, the
     \\guest agent, or a guest tracefs mount; it never falls back to the stock
-    \\kernel and never runs without the lab marker.
+    \\kernel and never runs without the lab marker. Scenario bpftrace programs
+    \\run only in the guest; a load/attach failure, a missing bpftrace (apk is
+    \\tried once), or over-cap output is a REFUSE with the guest's first error.
     \\
 ;
 
@@ -116,8 +120,8 @@ pub fn cmdLab(
             },
             .ok => |summary| {
                 try out.print(
-                    "lab: PASS {s} (vm {s}, kernel {s}, mutations {d}, events {d}, trace events {d}, window {d} B)\n",
-                    .{ summary.out, summary.vm, summary.kernel, summary.mutations, summary.events, summary.trace_events, summary.window_bytes },
+                    "lab: PASS {s} (vm {s}, kernel {s}, mutations {d}, bpf {d}, events {d}, trace events {d}, window {d} B)\n",
+                    .{ summary.out, summary.vm, summary.kernel, summary.mutations, summary.bpf, summary.events, summary.trace_events, summary.window_bytes },
                 );
                 return .ok;
             },
