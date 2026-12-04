@@ -13,6 +13,7 @@
 
 const std = @import("std");
 const backend = @import("backend.zig");
+const common = @import("common.zig");
 const bpf_mod = @import("bpf.zig");
 const evidence = @import("evidence.zig");
 const markers_mod = @import("markers.zig");
@@ -20,6 +21,16 @@ const scenario_mod = @import("scenario.zig");
 const smolvm = @import("smolvm.zig");
 const incident_bundle = @import("../incident/bundle.zig");
 const state_paths = @import("../platform/state_paths.zig");
+
+const absolutePath = common.absolutePath;
+const createDirs = common.createDirs;
+const join = common.join;
+const failureDetail = common.failureDetail;
+const hasTracepoint = common.hasTracepoint;
+const sysctlPath = common.sysctlPath;
+const copyFile = common.copyFile;
+const assembleLibDir = common.assembleLibDir;
+const cleanup = common.stopAndDelete;
 
 pub const Options = struct {
     scenario_path: []const u8,
@@ -47,88 +58,6 @@ pub const Result = union(enum) {
 fn refusedText(allocator: std.mem.Allocator, comptime fmt: []const u8, args: anytype) !Result {
     const text = try std.fmt.allocPrint(allocator, fmt, args);
     return .{ .refused = text };
-}
-
-fn absolutePath(io: std.Io, allocator: std.mem.Allocator, path: []const u8) ![]const u8 {
-    if (std.fs.path.isAbsolute(path)) return allocator.dupe(u8, path);
-    const cwd = try std.process.currentPathAlloc(io, allocator);
-    return std.fs.path.resolveAlloc(allocator, &.{ cwd, path });
-}
-
-/// Create one absolute directory, creating its parents first. The lab paths are
-/// absolute, and `Dir.createDirPath` on the cwd is not defined for absolute
-/// paths, so walk the tree with the absolute API.
-fn ensureDirAbsolute(io: std.Io, path: []const u8) !void {
-    std.Io.Dir.createDirAbsolute(io, path, .default_dir) catch |err| switch (err) {
-        error.PathAlreadyExists => return,
-        error.FileNotFound => {
-            const parent = std.fs.path.dirname(path) orelse return err;
-            try ensureDirAbsolute(io, parent);
-            std.Io.Dir.createDirAbsolute(io, path, .default_dir) catch |retry| switch (retry) {
-                error.PathAlreadyExists => {},
-                else => return retry,
-            };
-        },
-        else => return err,
-    };
-}
-
-fn createDirs(io: std.Io, paths: []const []const u8) !void {
-    for (paths) |path| try ensureDirAbsolute(io, path);
-}
-
-fn join(allocator: std.mem.Allocator, base: []const u8, name: []const u8) ![]const u8 {
-    return std.fmt.allocPrint(allocator, "{s}/{s}", .{ base, name });
-}
-
-/// The informative part of a failed guest command. A Zig error return trace
-/// ends with "(empty stack trace)", so the first `error:` line plus the frame
-/// that follows it are more useful than the tail. Bounded to 320 bytes.
-fn failureDetail(stderr: []const u8, stdout: []const u8) []const u8 {
-    const text = if (stderr.len != 0) stderr else stdout;
-    var first_error: ?usize = null;
-    var last_nonempty: []const u8 = "";
-    var pos: usize = 0;
-    while (pos < text.len) {
-        const line_end = std.mem.indexOfScalarPos(u8, text, pos, '\n') orelse text.len;
-        const trimmed = std.mem.trim(u8, text[pos..line_end], " \t\r");
-        if (trimmed.len != 0 and !std.mem.eql(u8, trimmed, "(empty stack trace)")) {
-            if (first_error == null and
-                (std.mem.startsWith(u8, trimmed, "error:") or
-                    std.mem.startsWith(u8, trimmed, "xsprof-guest:") or
-                    std.mem.startsWith(u8, trimmed, "xsprof-lab:") or
-                    std.mem.indexOf(u8, trimmed, "panic:") != null))
-            {
-                first_error = pos;
-            }
-            last_nonempty = trimmed;
-        }
-        pos = line_end + 1;
-    }
-    if (first_error) |begin| {
-        var end = std.mem.indexOfScalarPos(u8, text, begin, '\n') orelse text.len;
-        if (end < text.len) {
-            const next_end = std.mem.indexOfScalarPos(u8, text, end + 1, '\n') orelse text.len;
-            if (next_end - begin <= 320) end = next_end;
-        }
-        return std.mem.trim(u8, text[begin..@min(end, begin + 320)], " \t\r\n");
-    }
-    return last_nonempty;
-}
-
-fn hasTracepoint(scenario: scenario_mod.Scenario, name: []const u8) bool {
-    for (scenario.tracepoints) |tracepoint| {
-        if (std.mem.eql(u8, tracepoint, name)) return true;
-    }
-    return false;
-}
-
-/// Turn a sysctl key (`kernel.sched_migration_cost_ns`) into its /proc path.
-fn sysctlPath(allocator: std.mem.Allocator, key: []const u8) ![]const u8 {
-    var out = std.ArrayList(u8).empty;
-    try out.appendSlice(allocator, "/proc/sys/");
-    for (key) |c| try out.append(allocator, if (c == '.') '/' else c);
-    return out.toOwnedSlice(allocator);
 }
 
 /// The guest script. It mounts tracefs, proves sched_switch, reads each
@@ -232,53 +161,6 @@ fn reasonForExit(term: std.process.Child.Term, stderr: []const u8, stdout: []con
     };
 }
 
-fn copyFile(io: std.Io, source: []const u8, dest: []const u8, executable: bool) !void {
-    try std.Io.Dir.copyFileAbsolute(source, dest, io, .{});
-    if (executable) {
-        const file = try std.Io.Dir.openFileAbsolute(io, dest, .{});
-        defer file.close(io);
-        try file.setPermissions(io, std.Io.File.Permissions.fromMode(0o755));
-    }
-}
-
-fn assembleLibDir(io: std.Io, allocator: std.mem.Allocator, backend_info: backend.Backend, lib_dir: []const u8) !void {
-    const kernel_source = try absolutePath(io, allocator, backend_info.kernel_lib);
-    const kernel_name = std.fs.path.basename(kernel_source);
-    const kernel_dest = try join(allocator, lib_dir, kernel_name);
-    try copyFile(io, kernel_source, kernel_dest, false);
-    const link_path = try join(allocator, lib_dir, "libkrunfw.so.5");
-    std.Io.Dir.symLinkAbsolute(io, kernel_dest, link_path, .{}) catch |err| switch (err) {
-        error.PathAlreadyExists => {},
-        else => return err,
-    };
-    // libkrun.so / libkrun.so.2 ship beside the smolvm binary; without them
-    // SMOLVM_LIB_DIR is incomplete but smolvm's own fallback is what the
-    // tracefs refusal catches authoritatively.
-    if (std.fs.path.dirname(try absolutePath(io, allocator, backend_info.smolvm))) |smolvm_dir| {
-        const source_lib = try join(allocator, smolvm_dir, "lib");
-        var dir = std.Io.Dir.openDirAbsolute(io, source_lib, .{ .iterate = true }) catch return;
-        defer dir.close(io);
-        var iterator = dir.iterate();
-        while (try iterator.next(io)) |entry| {
-            if (!std.mem.startsWith(u8, entry.name, "libkrun.so")) continue;
-            const source = try join(allocator, source_lib, entry.name);
-            const dest = try join(allocator, lib_dir, entry.name);
-            try copyFile(io, source, dest, false);
-        }
-    }
-}
-
-fn cleanup(io: std.Io, allocator: std.mem.Allocator, machine: *const smolvm.Machine, env: *const std.process.Environ.Map) void {
-    if (smolvm.run(io, allocator, env, stopArgv(allocator, machine) catch return)) |outcome| {
-        var out = outcome;
-        out.deinit(allocator);
-    } else |_| {}
-    if (smolvm.run(io, allocator, env, deleteArgv(allocator, machine) catch return)) |outcome| {
-        var out = outcome;
-        out.deinit(allocator);
-    } else |_| {}
-}
-
 /// Best-effort bpftrace evidence after a guest exit 45/46. A missing marker
 /// means the lane never reached its stop phase, so nothing is written here and
 /// the caller keeps the guest's own refusal reason. Returns the collector's
@@ -297,14 +179,6 @@ fn bpfFailureEvidence(
     try evidence.writeScenario(io, allocator, lab_dir, scenario);
     try evidence.writeBpf(io, allocator, lab_dir, collected.rows);
     return collected.failure;
-}
-
-fn stopArgv(allocator: std.mem.Allocator, machine: *const smolvm.Machine) ![]const []const u8 {
-    return smolvm.stopArgv(allocator, machine);
-}
-
-fn deleteArgv(allocator: std.mem.Allocator, machine: *const smolvm.Machine) ![]const []const u8 {
-    return smolvm.deleteArgv(allocator, machine);
 }
 
 /// Run one scenario. The caller owns the returned strings' arena.
@@ -723,7 +597,7 @@ test "run completes against a fake smolvm and writes canonical bpf evidence" {
         \\    printf 'kprobe-map\n' > "$share/bpf/p2.txt"
         \\    : > "$share/bpf/p2.err"
         \\    printf 'XSPROF kernel=6.18.60\nXSPROF perf_event_paranoid=2\n'
-        \\    printf 'XSPROF before0=1000000\nXSPROF after0=500000\nXSPROF restored0=1000000\n'
+        \\    printf 'XSPROF before0=1000000\nXSPROF after0=200\nXSPROF restored0=1000000\n'
         \\
     );
     try fake.writer.print("printf 'XSPROF bpf0_sha={s}\\n'\n", .{p1_sha[0..]});

@@ -80,6 +80,7 @@ const wire_samples = [_]WireSample{
     .{ .path = "fixtures/real/macos-vm-sched.ndjson", .contract = "xsprof/event/v1", .format = .ndjson },
     .{ .path = "fixtures/lab/sched-tunable.scenario.json", .contract = "xsprof/lab-scenario/v1" },
     .{ .path = "fixtures/lab/bpf-sched.scenario.json", .contract = "xsprof/lab-scenario/v1" },
+    .{ .path = "fixtures/lab/ab-sched.scenario.json", .contract = "xsprof/lab-scenario/v1" },
 };
 
 /// Golden samples with a documented, non-schema disposition. `daemon-event` is

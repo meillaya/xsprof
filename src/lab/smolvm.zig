@@ -79,6 +79,19 @@ pub fn startArgv(allocator: std.mem.Allocator, machine: *const Machine) ![]const
     return argv(allocator, machine, &.{ "machine", "start", "--name", machine.name });
 }
 
+/// `machine start --branchable --name NAME`: branchability is decided at
+/// start; a machine started without the flag refuses `machine branch`.
+pub fn startBranchableArgv(allocator: std.mem.Allocator, machine: *const Machine) ![]const []const u8 {
+    return argv(allocator, machine, &.{ "machine", "start", "--branchable", "--name", machine.name });
+}
+
+/// `machine branch --from SOURCE --name CHILD --no-wait-ready`: boot the child
+/// from a CoW checkpoint of the running source; the caller waits for readiness
+/// with a bounded exec probe.
+pub fn branchArgv(allocator: std.mem.Allocator, source: *const Machine, child_name: []const u8) ![]const []const u8 {
+    return argv(allocator, source, &.{ "machine", "branch", "--from", source.name, "--name", child_name, "--no-wait-ready" });
+}
+
 /// `machine exec --name NAME -- sh -c SCRIPT`.
 pub fn execArgv(allocator: std.mem.Allocator, machine: *const Machine, script: []const u8) ![]const []const u8 {
     return argv(allocator, machine, &.{ "machine", "exec", "--name", machine.name, "--", "sh", "-c", script });
@@ -164,6 +177,26 @@ test "lifecycle argv pins the state dir, the name, and the host share" {
     try std.testing.expectEqualStrings("machine", start[3]);
     try std.testing.expectEqualStrings("start", start[4]);
     try std.testing.expectEqualStrings("/tmp/run/.lab/state", start[2]);
+
+    const branchable = try startBranchableArgv(allocator, &machine);
+    const expected_branchable = [_][]const u8{
+        "/opt/smolvm", "--state-dir",  "/tmp/run/.lab/state",
+        "machine",     "start",        "--branchable",
+        "--name",      "xsprof-lab-1",
+    };
+    try std.testing.expectEqual(expected_branchable.len, branchable.len);
+    for (expected_branchable, branchable) |want, got| try std.testing.expectEqualStrings(want, got);
+
+    const child = Machine{ .smolvm = "/opt/smolvm", .state_dir = "/tmp/run/.lab/state", .name = "xsprof-lab-1-child", .image = "alpine", .cpus = 4, .memory_mib = 4096, .share_host = "/tmp/run/.lab/share" };
+    const branch = try branchArgv(allocator, &machine, child.name);
+    const expected_branch = [_][]const u8{
+        "/opt/smolvm",     "--state-dir", "/tmp/run/.lab/state",
+        "machine",         "branch",      "--from",
+        "xsprof-lab-1",    "--name",      "xsprof-lab-1-child",
+        "--no-wait-ready",
+    };
+    try std.testing.expectEqual(expected_branch.len, branch.len);
+    for (expected_branch, branch) |want, got| try std.testing.expectEqualStrings(want, got);
 
     const exec = try execArgv(allocator, &machine, "echo hi");
     const expected_exec_tail = [_][]const u8{ "machine", "exec", "--name", "xsprof-lab-1", "--", "sh", "-c", "echo hi" };

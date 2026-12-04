@@ -1,6 +1,6 @@
 #!/bin/sh
-# Host-only smoke for lab mode: the M0 mutation/recorder lane and the M1a
-# guest bpftrace lane.
+# Host-only smoke for lab mode: the M0 mutation/recorder lane, the M1a guest
+# bpftrace lane, and the M1b branch A/B lane.
 #
 # This gate boots real smolvm microVMs with the pinned lab kernel. It needs
 # /dev/kvm, smolvm 1.38.x, the built lab kernel library, the static guest
@@ -13,7 +13,8 @@
 # Usage: sh qa/lab_smoke.sh [SCENARIO...]
 # Default: fixtures/lab/sched-tunable.scenario.json (mutation + recorder) and
 # fixtures/lab/bpf-sched.scenario.json (two bpftrace programs beside the
-# recorder).
+# recorder). Positional scenarios replace those `lab run` cases; the A/B case
+# on fixtures/lab/ab-sched.scenario.json always runs.
 # Prereqs:
 #   lab/kernel/build.sh                         # builds the lab libkrunfw
 #   ./tools/zig build                           # host binary + guest agent
@@ -132,3 +133,103 @@ PY
 
     say "PASS: $SCENARIO -> $OUT"
 done
+
+# --- Branch A/B ---------------------------------------------------------
+AB_SCENARIO=$ROOT/fixtures/lab/ab-sched.scenario.json
+AB_OUT=$TMP/run-ab
+[ -f "$AB_SCENARIO" ] || fail "scenario not found: $AB_SCENARIO"
+
+say "running A/B $AB_SCENARIO"
+"$BIN" lab ab "$AB_SCENARIO" --out "$AB_OUT" || fail "lab ab exited non-zero"
+
+for f in baseline.ndjson branch.ndjson lab/scenario.json lab/mutations.jsonl \
+    lab/branches.jsonl lab/compare.json \
+    baseline/window.ndjson baseline/summary.json baseline/report.html baseline/trace.json \
+    branch/window.ndjson branch/summary.json branch/report.html branch/trace.json; do
+    [ -s "$AB_OUT/$f" ] || fail "missing or empty A/B evidence file: $f"
+done
+
+python3 - "$AB_OUT" <<'PY'
+import hashlib
+import json
+import os
+import sys
+
+out = sys.argv[1]
+
+
+def sha256_file(path):
+    digest = hashlib.sha256()
+    with open(path, "rb") as handle:
+        for chunk in iter(lambda: handle.read(1 << 20), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def read_events(path):
+    count = 0
+    with open(path, encoding="utf-8") as handle:
+        for line in handle:
+            if line.strip():
+                json.loads(line)
+                count += 1
+    return count
+
+
+baseline_events = read_events(os.path.join(out, "baseline.ndjson"))
+branch_events = read_events(os.path.join(out, "branch.ndjson"))
+if baseline_events == 0 or branch_events == 0:
+    raise SystemExit("a window has no events")
+
+rows = []
+with open(os.path.join(out, "lab/branches.jsonl"), encoding="utf-8") as handle:
+    for line in handle:
+        if line.strip():
+            rows.append(json.loads(line))
+if [row.get("role") for row in rows] != ["baseline", "branch"]:
+    raise SystemExit(f"branches.jsonl roles are wrong: {[row.get('role') for row in rows]}")
+for row in rows:
+    for key in ("role", "vm", "kernel", "events", "window_bytes", "window_sha256", "mutations"):
+        if key not in row:
+            raise SystemExit(f"branches.jsonl row missing {key}")
+if rows[0]["mutations"] != []:
+    raise SystemExit("baseline row names mutations")
+if not rows[1]["mutations"]:
+    raise SystemExit("branch row has no mutation ids")
+if rows[0]["kernel"] != rows[1]["kernel"]:
+    raise SystemExit("A/B kernels differ")
+for row in rows:
+    window = os.path.join(out, "baseline.ndjson" if row["role"] == "baseline" else "branch.ndjson")
+    if sha256_file(window) != row["window_sha256"]:
+        raise SystemExit(f"window hash mismatch for {row['role']}")
+    if os.path.getsize(window) != row["window_bytes"]:
+        raise SystemExit(f"window size mismatch for {row['role']}")
+
+mutations = []
+with open(os.path.join(out, "lab/mutations.jsonl"), encoding="utf-8") as handle:
+    for line in handle:
+        if line.strip():
+            mutations.append(json.loads(line))
+if not mutations or any(not row.get("restored") for row in mutations):
+    raise SystemExit("mutation ledger is empty or not restored")
+
+with open(os.path.join(out, "lab/compare.json"), encoding="utf-8") as handle:
+    compare = json.load(handle)
+if compare.get("schema") != "xsprof/compare/v1":
+    raise SystemExit("compare.json is not xsprof/compare/v1")
+if compare.get("base_runs") != 1 or compare.get("candidate_runs") != 1:
+    raise SystemExit("compare.json run counts are wrong")
+for side, name in (("base_source", "baseline.ndjson"), ("candidate_source", "branch.ndjson")):
+    if not compare.get(side, "").endswith(name):
+        raise SystemExit(f"compare.json {side} does not name {name}")
+
+for role in ("baseline", "branch"):
+    with open(os.path.join(out, role, "summary.json"), encoding="utf-8") as handle:
+        json.load(handle)
+print(
+    f"lab_smoke: A/B parsed {baseline_events}/{branch_events} events, "
+    f"{len(rows)} branch rows, {len(mutations)} mutations"
+)
+PY
+
+say "PASS: A/B $AB_SCENARIO -> $AB_OUT"

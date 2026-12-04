@@ -391,15 +391,19 @@ pub const commands = [_]Command{
         .name = "lab",
         .group = .lab,
         .visible = true,
-        .summary = "VM experiments: scenario, mutation, capture",
+        .summary = "VM experiments: scenario, mutation, branch A/B",
         .usage =
         \\xsprof lab run SCENARIO --out DIR
-        \\Boot the smolvm VM with the pinned lab kernel, apply the scenario's
-        \\allowlisted sysctl mutation and bpftrace programs inside the guest,
-        \\record one window, restore the sysctl, and write the incident bundle
-        \\plus lab evidence. Refuses without /dev/kvm, smolvm 1.38.x, the lab
-        \\kernel, or the guest agent. XSPROF_SMOLVM, XSPROF_LAB_KERNEL_LIB,
-        \\XSPROF_LAB_GUEST_BIN.
+        \\xsprof lab ab SCENARIO --out DIR
+        \\run boots one smolvm VM with the pinned lab kernel, applies the
+        \\scenario's allowlisted sysctl mutations and bpftrace programs in the
+        \\guest, records one window, and writes the incident bundle plus lab
+        \\evidence. ab records an unmutated baseline on a branchable source,
+        \\branches the running VM into an independent child, applies the same
+        \\mutations only in the child, and writes both windows, both bundles,
+        \\branches.jsonl, and compare.json. Refuses without /dev/kvm, smolvm
+        \\1.38.x, the lab kernel, or the guest agent. XSPROF_SMOLVM,
+        \\XSPROF_LAB_KERNEL_LIB, XSPROF_LAB_GUEST_BIN.
         \\
         ,
         .handler = .lab,

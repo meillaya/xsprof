@@ -29,6 +29,16 @@ pub const MutationRow = struct {
     restored: bool,
 };
 
+pub const BranchRow = struct {
+    role: []const u8,
+    vm: []const u8,
+    kernel: []const u8,
+    events: usize,
+    window_bytes: u64,
+    window_sha256: []const u8,
+    mutations: []const []const u8,
+};
+
 fn createFile(io: std.Io, path: []const u8) !std.Io.File {
     return std.Io.Dir.createFileAbsolute(io, path, .{ .truncate = true });
 }
@@ -108,6 +118,33 @@ pub fn writeBpf(io: std.Io, allocator: std.mem.Allocator, lab_dir: []const u8, r
     try writeAll(io, path, text.written());
 }
 
+/// `lab/branches.jsonl`: one canonical row per A/B role, baseline first. The
+/// window hash covers the collected window file, and baseline mutations are an
+/// empty array (the source never mutates).
+pub fn writeBranches(io: std.Io, allocator: std.mem.Allocator, lab_dir: []const u8, rows: []const BranchRow) !void {
+    const path = try std.fmt.allocPrint(allocator, "{s}/branches.jsonl", .{lab_dir});
+    var text = std.Io.Writer.Allocating.init(allocator);
+    defer text.deinit();
+    var mutation_values: [scenario_mod.max_mutations]json.Value = undefined;
+    for (rows) |row| {
+        if (row.mutations.len > mutation_values.len) return error.TooManyMutations;
+        for (row.mutations, 0..) |id, index| {
+            mutation_values[index] = .{ .string = id };
+        }
+        try json.write(&text.writer, .{ .object = &.{
+            .{ .key = "events", .value = .{ .unsigned = @intCast(row.events) } },
+            .{ .key = "kernel", .value = .{ .string = row.kernel } },
+            .{ .key = "mutations", .value = .{ .array = mutation_values[0..row.mutations.len] } },
+            .{ .key = "role", .value = .{ .string = row.role } },
+            .{ .key = "vm", .value = .{ .string = row.vm } },
+            .{ .key = "window_bytes", .value = .{ .unsigned = row.window_bytes } },
+            .{ .key = "window_sha256", .value = .{ .string = row.window_sha256 } },
+        } });
+        try text.writer.writeByte('\n');
+    }
+    try writeAll(io, path, text.written());
+}
+
 /// Copy the guest recorder's window out of the shared mount into DIR.
 pub fn collectWindow(io: std.Io, share_window: []const u8, out_window: []const u8) !u64 {
     try std.Io.Dir.copyFileAbsolute(share_window, out_window, io, .{});
@@ -179,5 +216,47 @@ test "guest and mutation documents are canonical" {
             "\"id\":\"p1\",\"output\":\"bpf/p1.txt\",\"output_bytes\":16," ++
             "\"sha256\":\"ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad\"}\n",
         bpf_text,
+    );
+}
+
+test "branch rows are canonical and the baseline mutation list stays empty" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const len = try tmp.dir.realPath(std.testing.io, &buffer);
+    const root = try allocator.dupe(u8, buffer[0..len]);
+    const io = std.testing.io;
+
+    try writeBranches(io, allocator, root, &.{
+        .{
+            .role = "baseline",
+            .vm = "xsprof-ab-src-1",
+            .kernel = "6.18.60",
+            .events = 4000,
+            .window_bytes = 101,
+            .window_sha256 = "aa",
+            .mutations = &.{},
+        },
+        .{
+            .role = "branch",
+            .vm = "xsprof-ab-child-1",
+            .kernel = "6.18.60",
+            .events = 4100,
+            .window_bytes = 202,
+            .window_sha256 = "bb",
+            .mutations = &.{"m1"},
+        },
+    });
+    const path = try std.fmt.allocPrint(allocator, "{s}/branches.jsonl", .{root});
+    const text = try std.Io.Dir.cwd().readFileAlloc(io, path, allocator, .limited(4096));
+    try std.testing.expectEqualStrings(
+        "{\"events\":4000,\"kernel\":\"6.18.60\",\"mutations\":[],\"role\":\"baseline\"," ++
+            "\"vm\":\"xsprof-ab-src-1\",\"window_bytes\":101,\"window_sha256\":\"aa\"}\n" ++
+            "{\"events\":4100,\"kernel\":\"6.18.60\",\"mutations\":[\"m1\"],\"role\":\"branch\"," ++
+            "\"vm\":\"xsprof-ab-child-1\",\"window_bytes\":202,\"window_sha256\":\"bb\"}\n",
+        text,
     );
 }

@@ -73,8 +73,37 @@ schema:
 }
 ```
 
-`xsprof lab run scenario.json` boots the VM, snapshots it, applies the
-mutations, runs the workload, captures, and writes the evidence bundle.
+`xsprof lab run scenario.json` boots the VM, applies the mutations, records one
+window, restores every sysctl, and writes the evidence bundle.
+
+## Branch A/B
+
+`xsprof lab ab scenario.json --out DIR` answers "what changes if" against a
+control that shares the source's state. The source is started with
+`machine start --branchable` and records `baseline.ndjson` unmutated. smolvm
+then boots an independent child from a CoW checkpoint of the running source
+(`machine branch --from SRC --name CHILD --no-wait-ready`); the host waits with
+a bounded `exec` probe and applies the scenario's mutations only in the child
+before recording `branch.ndjson`. Both machines are stopped and deleted on
+success and on refusal.
+
+Evidence:
+
+- `baseline.ndjson`, `branch.ndjson`: the two windows;
+- `baseline/` and `branch/`: the normal incident bundle (`window.ndjson`,
+  `summary.json`, `report.html`, `trace.json`);
+- `lab/branches.jsonl`: one canonical row per role (role, vm, kernel, events,
+  window_bytes, window_sha256, mutation ids; the baseline list is empty);
+- `lab/mutations.jsonl`: the branch ledger only;
+- `lab/scenario.json`: the canonical scenario;
+- `lab/compare.json`: a standard `xsprof/compare/v1` report built from the two
+  windows through the same analysis path as `xsprof compare`.
+
+Refusal is fail-closed: a branch smolvm rejects (its own message, including
+"was not started as branchable"), a child that never becomes ready, either
+capture failing, or a mutation that is missing, unapplied, or unrestored. A
+scenario with `bpf` programs is refused by `ab` rather than silently dropped;
+the eBPF lane is a single-VM feature.
 
 ## Session protocol
 
@@ -124,11 +153,14 @@ REFUSE, never a silent fallback.
 - stock kernel, no `/sys/kernel/tracing` mount point: REFUSE;
 - tracefs present but `sched_switch` absent: REFUSE;
 - mutation outside the allowlist: REFUSE before boot.
+- A/B only: branch rejected or the child never ready, a missing/empty window,
+  an unapplied or unrestored branch mutation, or a `bpf` scenario: REFUSE.
 
 ## Gates
 
 - schema and unit tests in `check`; scenario fixtures under `fixtures/lab/`;
-- `lab-smoke`, KVM only: one scenario, one mutation, evidence assertions;
+- `lab-smoke`, KVM only: `lab run` on the mutation and bpf fixtures and one
+  `lab ab` case, with evidence/branches/compare assertions;
 - replay lane, no KVM: unkernel runs `xsprof why` on a fixture in Debian
   aarch64; this is the portable CI lane;
 - `no_host_mutation.sh` extends to record rows (`host_mutation=false`) and lab
