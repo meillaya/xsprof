@@ -40,7 +40,7 @@ status=$?
 set -e
 [ "$status" -eq 4 ] || fail "missing kernels must REFUSE with exit 4 (got $status)"
 grep -q 'REFUSE' "$TMP/stderr" || fail "refusal reason is missing"
-grep -Eq 'no /dev/kvm|baseline kernel library missing' "$TMP/stderr" || fail "refusal does not name the first missing capability"
+grep -Eq 'no /dev/kvm|smolvm|baseline kernel library missing' "$TMP/stderr" || fail "refusal does not name the first missing capability"
 [ ! -e "$TMP/out" ] || fail "refusal created the output directory"
 
 set +e

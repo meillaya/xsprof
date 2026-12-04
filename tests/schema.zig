@@ -32,6 +32,6 @@ test "an unknown top-level field fails closed" {
     var document = try schema.Schema.parse(allocator, schema_text);
     defer document.deinit();
     const fixture = try readFile(allocator, "fixtures/ab/smoke.scenario.json");
-    const invalid = try std.mem.replaceOwned(u8, allocator, fixture, "\"runs\":3", "\"runs\":3,\"unexpected\":1");
+    const invalid = try std.mem.replaceOwned(u8, allocator, fixture, "\"vm\":", "\"unexpected\":1,\"vm\":");
     try std.testing.expectError(error.ValidationFailed, document.validateText(invalid));
 }
