@@ -1,0 +1,99 @@
+name: External pilot run
+description: "Report back from running `xsprof ab` on a real scheduler or kernel change. Privacy-safe: never attach secrets."
+title: "[pilot] "
+labels: ["feedback"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        This form is the product's only proof: whether `xsprof ab` produced a
+        decision on real work, and whether you acted on it.
+
+        Paste only what you have already redacted. No tokens, environment
+        variables, hostnames, account names, or paths you consider private.
+        The decision line from `DIR/report.md` and the `decision` block of
+        `DIR/lab/compare.json` are enough to start.
+  - type: textarea
+    id: change
+    attributes:
+      label: What change were you A/B testing?
+      description: Baseline vs candidate in your words — two kernel builds, a scheduler or sched_ext policy, a sched_* or vm.* sysctl, a patch.
+      placeholder: "baseline: 6.18.60 PREEMPT_NONE HZ 250; candidate: same tree with PREEMPT and HZ 1000"
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Version, scenario, and run count
+      description: Output of `xsprof version`, the scenario you used, and runs per arm. Attach the scenario file rather than pasting it.
+      placeholder: "xsprof 2.0.0; my-scheduler.scenario.json; runs 8"
+    validations:
+      required: true
+  - type: input
+    id: host
+    attributes:
+      label: Host shape
+      description: Distribution, kernel version, CPU count, KVM or bare metal. No hostnames or accounts.
+      placeholder: "CachyOS, 7.3.6-3-cachyos, 16 cores, /dev/kvm"
+    validations:
+      required: true
+  - type: dropdown
+    id: decision
+    attributes:
+      label: What did it decide?
+      description: The decision in DIR/lab/compare.json and the exit code.
+      options:
+        - "PASS (0)"
+        - "FAIL (1)"
+        - "INCONCLUSIVE (3)"
+        - "REFUSE (4)"
+    validations:
+      required: true
+  - type: dropdown
+    id: trust
+    attributes:
+      label: Did you believe the decision?
+      options:
+        - "Yes: it matched what I saw elsewhere"
+        - "Mostly: direction was right, number was off"
+        - "No: it decided the wrong way"
+        - "It failed before deciding"
+    validations:
+      required: true
+  - type: textarea
+    id: acted
+    attributes:
+      label: What did you do with the decision?
+      description: This is the only demand signal. Shipped it, dropped the patch, opened a PR, argued with the numbers.
+      placeholder: "Dropped the HZ 1000 change because ..."
+  - type: textarea
+    id: friction
+    attributes:
+      label: What was wrong, missing, or too hard?
+      description: Noise floor, run count, schema, build time, kernel recipe, evidence you needed and did not get. Be blunt.
+  - type: dropdown
+    id: again
+    attributes:
+      label: Would you run it on your next scheduler or kernel change?
+      options:
+        - "Yes"
+        - "Maybe, if <what> changes"
+        - "No"
+    validations:
+      required: true
+  - type: checkboxes
+    id: artifacts
+    attributes:
+      label: Optional sanitized artifacts
+      description: Only what you have already redacted. No artifact is required to read the report.
+      options:
+        - label: I can attach the scenario file
+        - label: I can attach a redacted lab/compare.json
+        - label: I can attach the decision section of report.md
+  - type: checkboxes
+    id: privacy
+    attributes:
+      label: Privacy confirmation
+      options:
+        - label: This report contains no tokens, secrets, hostnames, account names, or environment variables.
+          required: true
