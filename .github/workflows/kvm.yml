@@ -1,0 +1,115 @@
+name: kvm
+
+# The KVM gate. GitHub-hosted runners have no nested virtualization, so this
+# runs only on a self-hosted runner that advertises the `kvm` label. It is
+# opt-in (workflow_call / workflow_dispatch): a repository without such a
+# runner must not queue jobs forever, and untrusted pull requests must never
+# reach a KVM runner.
+#
+# Runner prerequisites are in docs/CI.md: /dev/kvm, smolvm 1.38.x,
+# XSPROF_SCX_IMAGE (a glibc rootfs), and the build toolchain. The workflow
+# caches built artifacts; a cache miss builds them (the sched-ext kernel takes
+# about 12 minutes).
+
+on:
+  workflow_call:
+    inputs:
+      full:
+        description: "Also build the baseline and candidate kernels and run lab-smoke"
+        type: boolean
+        default: false
+      scheduler:
+        description: "Scheduler artifact to run (path under lab/scx/build)"
+        type: string
+        default: lab/scx/build/scx_bpfland
+      image:
+        description: "glibc image/rootfs; defaults to vars.XSPROF_SCX_IMAGE"
+        type: string
+        default: ""
+      smolvm:
+        description: "smolvm path; defaults to vars.XSPROF_SMOLVM or PATH"
+        type: string
+        default: ""
+      runner_labels:
+        description: "JSON array of runner labels"
+        type: string
+        default: '["self-hosted", "linux", "x64", "kvm"]'
+  workflow_dispatch:
+    inputs:
+      full:
+        description: "Also build the baseline and candidate kernels and run lab-smoke"
+        type: boolean
+        default: false
+      scheduler:
+        description: "Scheduler artifact to run (path under lab/scx/build)"
+        type: string
+        default: lab/scx/build/scx_bpfland
+      image:
+        description: "glibc image/rootfs; defaults to vars.XSPROF_SCX_IMAGE"
+        type: string
+        default: ""
+      smolvm:
+        description: "smolvm path; defaults to vars.XSPROF_SMOLVM or PATH"
+        type: string
+        default: ""
+      runner_labels:
+        description: "JSON array of runner labels"
+        type: string
+        default: '["self-hosted", "linux", "x64", "kvm"]'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: kvm-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  gate:
+    runs-on: ${{ fromJSON(inputs.runner_labels) }}
+    timeout-minutes: 120
+    env:
+      ZIG_GLOBAL_CACHE_DIR: ${{ github.workspace }}/.zig-cache/global
+      ZIG_LOCAL_CACHE_DIR: ${{ github.workspace }}/.zig-cache
+      XSPROF_SCX_IMAGE: ${{ inputs.image != '' && inputs.image || vars.XSPROF_SCX_IMAGE }}
+      XSPROF_SMOLVM: ${{ inputs.smolvm != '' && inputs.smolvm || vars.XSPROF_SMOLVM }}
+      XSPROF_SCX_SCHEDULER: ${{ inputs.scheduler }}
+      XSPROF_KVM_FULL: ${{ inputs.full && '1' || '0' }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Cache pinned Zig toolchain
+        uses: actions/cache@v4
+        with:
+          path: .tools
+          key: kvm-zig-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('tools/zig', 'tools/bootstrap.sh') }}
+
+      - name: Cache Zig build cache
+        uses: actions/cache@v4
+        with:
+          path: .zig-cache
+          key: kvm-zig-cache-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('build.zig', 'build.zig.zon') }}
+          restore-keys: |
+            kvm-zig-cache-${{ runner.os }}-${{ runner.arch }}-
+
+      # Exact key only: a stale kernel or scheduler must never be reused after
+      # a recipe change, so a miss rebuilds instead of restoring an older hit.
+      - name: Cache lab artifacts
+        uses: actions/cache@v4
+        with:
+          path: |
+            lab/kernel/build/libkrunfw/libkrunfw.so.5.5.0
+            lab/kernel/build/candidate/libkrunfw/libkrunfw.so.5.5.0
+            lab/kernel/build/sched-ext/libkrunfw/libkrunfw.so.5.5.0
+            lab/scx/build/xsprof_fifo
+            lab/scx/build/scx_*
+          key: kvm-lab-${{ runner.os }}-${{ hashFiles('lab/kernel/build.sh', 'lab/kernel/*.patch', 'lab/scx/build.sh', 'lab/scx/patches/**', 'lab/scx/fifo/**') }}
+
+      - name: Bootstrap Zig 0.17.0
+        run: sh tools/bootstrap.sh
+
+      - name: Build the CLI and guest binaries
+        run: ./tools/zig build
+
+      - name: KVM gates
+        run: sh qa/kvm_ci.sh
