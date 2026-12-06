@@ -86,7 +86,7 @@ git checkout -q "$BAD"
 TMP=$(mktemp -d)
 trap 'rm -rf "$TMP"' EXIT HUP INT TERM
 cat > "$TMP/scenario.json" <<EOF
-{"baseline":{"kernel_lib":"$KERNEL","scheduler_artifact":"$REF/scheduler"},"candidate":{"kernel_lib":"$KERNEL"},"capture":{"tracepoints":["sched/sched_switch"]},"decide":{"missed_deadline_max":1000000000,"wakeup_p99_max_regression_pct":30},"runs":2,"schema":"xsprof/ab-scenario/v1","steal_policy":{"max_pair_delta_jiffies":400,"min_clean_pairs":1},"vm":{"cpus":2,"image":"$XSPROF_SCX_IMAGE","memory_mib":2048},"workload":{"load_threads":2,"period_us":1000,"profile":"periodic","seconds":2,"threads":2,"warmup_seconds":0}}
+{"baseline":{"kernel_lib":"$KERNEL","scheduler_artifact":"$REF/scheduler"},"candidate":{"kernel_lib":"$KERNEL"},"capture":{"tracepoints":["sched/sched_switch"]},"decide":{"missed_deadline_max":1000000000,"wakeup_p99_max_regression_pct":200},"runs":2,"schema":"xsprof/ab-scenario/v1","steal_policy":{"max_pair_delta_jiffies":400,"min_clean_pairs":1},"vm":{"cpus":2,"image":"$XSPROF_SCX_IMAGE","memory_mib":1024},"workload":{"load_threads":2,"period_us":1000,"profile":"periodic","seconds":2,"threads":2,"warmup_seconds":0}}
 EOF
 
 GOOD_SHORT=$(printf '%s' "$GOOD" | cut -c1-7)

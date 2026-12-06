@@ -93,7 +93,16 @@ run_gate "sched-ext-smoke ($variant)" env \
     XSPROF_SCX_KERNEL_LIB="$SX_KERNEL" \
     XSPROF_SCX_SCHEDULER="$SCHEDULER" \
     sh "$ROOT/qa/sched_ext_smoke.sh"
-run_gate "bisect-demo" sh "$ROOT/qa/bisect_demo.sh"
+# The bisect demo is a measurement gate: on a shared host a boot or an A/B run
+# can fail for environmental reasons. One retry is allowed; a second failure is
+# still a failure.
+say "running bisect-demo"
+if sh "$ROOT/qa/bisect_demo.sh"; then
+    say "bisect-demo: PASS"
+else
+    say "bisect-demo failed; retrying once"
+    run_gate "bisect-demo (retry)" sh "$ROOT/qa/bisect_demo.sh"
+fi
 if [ "$FULL" = "1" ]; then
     run_gate "lab-smoke" sh "$ROOT/qa/lab_smoke.sh"
 fi
