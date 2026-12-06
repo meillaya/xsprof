@@ -18,8 +18,9 @@ tail gate, and the documentation tree.
 - `.github/workflows/kvm.yml` and `qa/kvm_ci.sh`: a reusable KVM gate for a
   self-hosted runner. It builds missing kernels and schedulers, caches them by
   exact recipe hash, and fails (rather than skips) when a runner prerequisite
-  is missing. Opt-in only: GitHub-hosted runners cannot run it and untrusted
-  pull requests never reach it.
+  is missing. Once a runner is registered, `.github/workflows/kvm-push.yml`
+  exercises it on every push to `main`; GitHub-hosted runners cannot run it,
+  and untrusted pull requests never reach it.
 - `qa/docs_links.sh` and `./tools/zig build docs-links`: relative-link checking
   for the documentation tree. `check-ci` now actually runs the documentation
   gate its description promised.
@@ -40,7 +41,9 @@ tail gate, and the documentation tree.
 - `./tools/zig build check`, `check-ci`, and `test` pass; the docs link gate
   checks the tree.
 - `qa/sched_ext_smoke.sh` with `scx_lavd` passes; `qa/bisect_demo.sh` finds the
-  known regression; `qa/kvm_ci.sh` passes locally.
+  known regression; `qa/kvm_ci.sh` passes locally and on the registered
+  self-hosted runner (sched-ext smoke and bisect demo both PASS, artifacts
+  cached).
 - EEVDF vs `scx_lavd` was attempted four times on this host (5, 5, 7, and 5
   runs with a looser pair policy). The host was IO-saturated and the steal
   gate left 0, 1, 1, and 1 clean pairs, so every attempt was `INCONCLUSIVE`.

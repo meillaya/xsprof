@@ -13,10 +13,12 @@ without such a runner never queues a KVM job.
 
 ## The workflow
 
-`.github/workflows/kvm.yml` runs on a runner labelled
-`[self-hosted, linux, x64, kvm]` and is triggered only by `workflow_dispatch`
-or `workflow_call`. It never runs on `pull_request`: an untrusted PR must not
-reach a runner that can boot VMs.
+`.github/workflows/kvm.yml` is the reusable gate. It runs on a runner labelled
+`[self-hosted, linux, x64, kvm]` and is triggered by `workflow_dispatch`,
+`workflow_call`, and — through `.github/workflows/kvm-push.yml` — every push to
+`main`. Keeping the push trigger in a caller leaves the gate's inputs always
+defined. It never runs on `pull_request`: an untrusted PR must not reach a
+runner that can boot VMs.
 
 Inputs:
 
@@ -48,6 +50,31 @@ jobs:
     with:
       scheduler: lab/scx/build/scx_lavd
 ```
+
+## Registering the runner
+
+On the KVM host, register the runner once with the `kvm` label, then start it:
+
+```sh
+# registration token (repo admin)
+gh api -X POST repos/<owner>/<repo>/actions/runners/registration-token --jq .token
+
+# actions/runner linux-x64 release
+./config.sh --url https://github.com/<owner>/<repo> --token "$TOKEN" \
+  --name xsprof-kvm --labels kvm --work _work --unattended --replace
+./run.sh
+```
+
+Set the two repository variables the gate reads:
+
+```sh
+gh variable set XSPROF_SMOLVM --body /path/to/smolvm
+gh variable set XSPROF_SCX_IMAGE --body /path/to/glibc-rootfs
+```
+
+The runner user needs `/dev/kvm`, the build toolchain, and read access to the
+image. A `nohup`/systemd start keeps it online; `docs/CI.md` is the contract,
+not an installer.
 
 ## What the gate runs
 
