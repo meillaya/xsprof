@@ -1,0 +1,23 @@
+name: kvm-push
+
+# Make the reusable KVM gate run on main. Keeping the push trigger in a caller
+# workflow leaves kvm.yml dispatch/call-only, so its inputs are always defined
+# and a direct push cannot evaluate a null input.
+#
+# The job runs on the self-hosted runner labelled `kvm` and needs the runner
+# prerequisites in docs/CI.md (notably /dev/kvm and XSPROF_SCX_IMAGE).
+
+on:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: kvm-push-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  kvm:
+    uses: ./.github/workflows/kvm.yml
