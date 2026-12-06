@@ -40,11 +40,11 @@ cat > "$WORK/build.sh" <<'EOS'
 #!/bin/sh
 set -eu
 W=$(mktemp -d); trap 'rm -rf "$W"' EXIT
-T="$LAB/kernel/build/sched-ext/libkrunfw/linux-6.18.60/tools"
+# Only vmlinux.h comes from the lab kernel's BTF snapshot; the libbpf headers
+# are the host's, so the gate works from the CI cache without a kernel tree.
 clang -target bpf -D__TARGET_ARCH_x86 -O2 -g -Wall \
-  -I "$LAB/lab/scx/build/cache/vmlinux/arch/x86" \
-  -I "$T/bpf/resolve_btfids/libbpf/include/bpf" \
-  -I "$T/lib" -I "$T/include" -c fifo.bpf.c -o "$W/fifo.bpf.o"
+  -I "$LAB/lab/scx/build/cache/vmlinux/arch/x86" -I /usr/include \
+  -c fifo.bpf.c -o "$W/fifo.bpf.o"
 (cd "$W" && xxd -i fifo.bpf.o > fifo_obj.h)
 mkdir -p out
 cc -O2 -Wall -I "$W" -o out/scheduler loader.c -lbpf -lelf -lz

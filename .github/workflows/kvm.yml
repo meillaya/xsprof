@@ -103,7 +103,8 @@ jobs:
             lab/kernel/build/sched-ext/libkrunfw/libkrunfw.so.5.5.0
             lab/scx/build/xsprof_fifo
             lab/scx/build/scx_*
-          key: kvm-lab-${{ runner.os }}-${{ hashFiles('lab/kernel/build.sh', 'lab/kernel/*.patch', 'lab/scx/build.sh', 'lab/scx/patches/**', 'lab/scx/fifo/**') }}
+            lab/scx/build/cache/
+          key: kvm-lab-v2-${{ runner.os }}-${{ hashFiles('lab/kernel/build.sh', 'lab/kernel/*.patch', 'lab/scx/build.sh', 'lab/scx/patches/**', 'lab/scx/fifo/**') }}
 
       - name: Bootstrap Zig 0.17.0
         run: sh tools/bootstrap.sh
