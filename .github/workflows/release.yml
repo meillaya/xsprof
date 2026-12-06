@@ -160,6 +160,9 @@ jobs:
       - name: Publish release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          # gh needs a repository to target: this job deliberately has no
+          # checkout, so name the repo instead of relying on a .git directory.
+          GH_REPO: ${{ github.repository }}
           VERSION: ${{ needs.preflight.outputs.version }}
         run: |
           set -eu
