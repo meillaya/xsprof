@@ -58,8 +58,19 @@ const fake_smolvm =
     \\      2) p99=$((base + 2)) ;;
     \\      *) p99=$((base - 1)) ;;
     \\    esac
+    \\    case "$arm:$run" in
+    \\      baseline:*) steal=8 ;;
+    \\      candidate:1) steal=8 ;;
+    \\      *) steal=40 ;;
+    \\    esac
     \\    share=$(cat "$state/share")
-    \\    printf '{"aggregate":{"elapsed_us":2000000,"max_us":300,"missed":0,"p50_us":10,"p999_us":200,"p99_us":%s,"samples":4000},"config":{"load_threads":0,"period_us":1000,"seconds":2,"threads":2,"warmup_seconds":0},"host_mutation":false,"schema":"xsprof/workload/v1","threads":[]}\n' "$p99" > "$share/workload.json"
+    \\    if [ -f "$here/v2" ]; then
+    \\      printf '{"aggregate":{"elapsed_us":2000000,"max_us":300,"missed":0,"p50_us":10,"p999_us":200,"p99_us":%s,"samples":4000},"config":{"aligned_start":false,"fork_storm":0,"load_threads":0,"period_us":1000,"seconds":2,"threads":2,"warmup_seconds":0},"host_mutation":false,"outlier_config":{"evicted":0,"k":256},"outliers":[{"cpu":0,"deadline_ns":1000000,"late_us":90,"observed_ns":1000090,"thread_id":0,"tid":101}],"schema":"xsprof/workload/v2","steal":{"after":12,"before":4,"delta_jiffies":%s,"elapsed_us":2000000},"threads":[]}\n' "$p99" "$steal" > "$share/workload.json"
+    \\      printf '{"a":101,"b":0,"c":0,"comm":"xsprof-w0","cpu":0,"event":"sched_wakeup","host_mutation":false,"pid":9,"schema":"xsprof/event/v1","tid":-1,"ts_ns":1000000}\n' > "$share/window.ndjson"
+    \\      printf '{"a":101,"b":0,"c":0,"comm":"xsprof-w0","cpu":0,"detail":"other","event":"sched_switch","host_mutation":false,"pid":-1,"schema":"xsprof/event/v1","tid":-1,"ts_ns":1000040}\n' >> "$share/window.ndjson"
+    \\    else
+    \\      printf '{"aggregate":{"elapsed_us":2000000,"max_us":300,"missed":0,"p50_us":10,"p999_us":200,"p99_us":%s,"samples":4000},"config":{"load_threads":0,"period_us":1000,"seconds":2,"threads":2,"warmup_seconds":0},"host_mutation":false,"schema":"xsprof/workload/v1","threads":[]}\n' "$p99" > "$share/workload.json"
+    \\    fi
     \\    printf 'XSPROF kernel=6.18.60-%s\nXSPROF cmdline=test\nXSPROF-OK\n' "$arm"
     \\    printf 'exec %s\n' "$name" >> "$here/calls.log"
     \\    ;;
@@ -257,4 +268,82 @@ test "ab refuses identical arms before creating the output directory" {
     try testing.expect(std.meta.activeTag(result) == .refused);
     try testing.expect(std.mem.indexOf(u8, result.refused, "identical") != null);
     try testing.expectError(error.FileNotFound, std.Io.Dir.accessAbsolute(testing.io, out, .{}));
+}
+
+fn capturesScenarioFile(allocator: std.mem.Allocator, fake: Fake, runs: u32, min_clean: u32) ![]const u8 {
+    const path = try std.fmt.allocPrint(allocator, "{s}/capture-scenario.json", .{fake.root});
+    const text = try std.fmt.allocPrint(
+        allocator,
+        "{{\"baseline\":{{\"kernel_lib\":\"{s}\"}},\"candidate\":{{\"kernel_lib\":\"{s}\"}}," ++
+            "\"capture\":{{\"tracepoints\":[\"sched/sched_switch\",\"sched/sched_wakeup\"]}}," ++
+            "\"decide\":{{\"missed_deadline_max\":0,\"wakeup_p99_max_regression_pct\":10}}," ++
+            "\"runs\":{d},\"schema\":\"xsprof/ab-scenario/v1\"," ++
+            "\"steal_policy\":{{\"max_pair_delta_jiffies\":4,\"min_clean_pairs\":{d}}}," ++
+            "\"vm\":{{\"cpus\":2,\"image\":\"alpine\",\"memory_mib\":1024}}," ++
+            "\"workload\":{{\"period_us\":1000,\"seconds\":2,\"threads\":2,\"warmup_seconds\":0}}}}",
+        .{ fake.baseline_kernel, fake.candidate_kernel, runs, min_clean },
+    );
+    try writeFile(path, text, false);
+    return path;
+}
+
+test "capture and steal gating produce attribution and an inconclusive verdict" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    const fake = try setupFake(allocator, &tmp);
+    try writeFile(try std.fmt.allocPrint(allocator, "{s}/v2", .{fake.root}), "", false);
+    const scenario_path = try capturesScenarioFile(allocator, fake, 3, 2);
+    const out = try std.fmt.allocPrint(allocator, "{s}/out", .{fake.root});
+
+    const result = try ab.run(testing.io, allocator, fake.env, .{
+        .scenario_path = scenario_path,
+        .out = out,
+        .probe_options = .{ .kvm_path = fake.kvm },
+        .name_tag = "test",
+    });
+    const summary = switch (result) {
+        .ok => |value| value,
+        .refused => |reason| {
+            std.debug.print("ab refused: {s}\n", .{reason});
+            return error.TestUnexpectedResult;
+        },
+    };
+    // Only run 1 kept both arms at an 8-jiffy steal delta; runs 2 and 3 are
+    // contaminated, so the two clean pairs the scenario demands are missing.
+    try testing.expectEqual(decision.Decision.inconclusive, summary.decision);
+
+    const compare_text = try readAll(allocator, try std.fmt.allocPrint(allocator, "{s}/lab/compare.json", .{out}), 64 * 1024);
+    const parsed = try std.json.parseFromSlice(std.json.Value, allocator, compare_text, .{});
+    const steal = parsed.value.object.get("steal").?.object;
+    try testing.expectEqual(true, steal.get("gated").?.bool);
+    try testing.expectEqual(@as(i64, 1), steal.get("clean_pairs").?.integer);
+    try testing.expectEqual(@as(i64, 2), steal.get("excluded_pairs").?.integer);
+
+    for (1..4) |run_index| {
+        for ([_][]const u8{ "baseline", "candidate" }) |role| {
+            const attribution = try readAll(
+                allocator,
+                try std.fmt.allocPrint(allocator, "{s}/{s}/run-{d}/attribution.json", .{ out, role, run_index }),
+                64 * 1024,
+            );
+            const document = try std.json.parseFromSlice(std.json.Value, allocator, attribution, .{});
+            try testing.expectEqualStrings("xsprof/ab-attribution/v1", document.value.object.get("schema").?.string);
+            const samples = document.value.object.get("samples").?.array;
+            try testing.expectEqual(@as(usize, 1), samples.items.len);
+            // The fake wakes the thread and switches to it on the same CPU.
+            try testing.expectEqualStrings("dispatched", samples.items[0].object.get("class").?.string);
+        }
+    }
+
+    const evidence_text = try readAll(allocator, try std.fmt.allocPrint(allocator, "{s}/lab/evidence.jsonl", .{out}), 16 * 1024);
+    var lines = std.mem.splitScalar(u8, evidence_text, '\n');
+    while (lines.next()) |line| {
+        if (line.len == 0) continue;
+        const row = try std.json.parseFromSlice(std.json.Value, allocator, line, .{});
+        try testing.expectEqual(@as(i64, 1), row.value.object.get("outlier_count").?.integer);
+        try testing.expect(row.value.object.get("steal_delta_jiffies").? != .null);
+    }
 }

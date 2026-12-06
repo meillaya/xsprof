@@ -25,6 +25,9 @@ pub const Kind = enum(u16) {
     refusal,
     incident,
     runtime_sample,
+    /// Measured runqueue wait: `a` is the woken pid, `b` the wait in
+    /// nanoseconds as the kernel reported it, `comm` the task that waited.
+    sched_stat_wait,
     /// Experimental per-PID sampled stack (perf software CPU clock +
     /// PERF_SAMPLE_CALLCHAIN). `a` is the sample IP; `stack` is the recorded
     /// callchain (leaf first) and may be absent for IP-only sampling.
@@ -56,7 +59,7 @@ pub fn kindName(kind: Kind) []const u8 {
 /// names the subject. Presentation must use this, not the raw sample pid.
 pub fn subjectPid(entry: RawEvent) i32 {
     return switch (entry.kind) {
-        .sched_switch, .sched_wakeup => @intCast(@min(entry.a, std.math.maxInt(i32))),
+        .sched_switch, .sched_wakeup, .sched_stat_wait => @intCast(@min(entry.a, std.math.maxInt(i32))),
         else => entry.pid,
     };
 }

@@ -1,4 +1,4 @@
-pub const version = "2.0.0";
+pub const version = "2.2.0";
 pub const program = "xsprof";
 
 pub fn line() []const u8 {
@@ -6,5 +6,5 @@ pub fn line() []const u8 {
 }
 
 test "version line is stable" {
-    try @import("std").testing.expectEqualStrings("xsprof 2.0.0\n", line());
+    try @import("std").testing.expectEqualStrings("xsprof 2.2.0\n", line());
 }

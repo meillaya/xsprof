@@ -150,6 +150,19 @@ pub fn build(b: *std.Build) void {
     check_ci.dependOn(check);
 
     // Host-only real gate: KVM, smolvm, both kernel builds. Never in CI.
+    // Host-only: needs a CONFIG_SCHED_CLASS_EXT=y kernel and a matching
+    // scheduler binary supplied through the environment. Never in CI.
+    const sched_ext_smoke = b.addSystemCommand(&.{ "sh", "qa/sched_ext_smoke.sh" });
+    sched_ext_smoke.step.dependOn(b.getInstallStep());
+    const sched_ext_smoke_step = b.step("sched-ext-smoke", "KVM sched_ext arm gate (needs supplied artifacts)");
+    sched_ext_smoke_step.dependOn(&sched_ext_smoke.step);
+
+    // Host-only: proves `xsprof bisect` locates a known regression commit.
+    const bisect_demo = b.addSystemCommand(&.{ "sh", "qa/bisect_demo.sh" });
+    bisect_demo.step.dependOn(b.getInstallStep());
+    const bisect_demo_step = b.step("bisect-demo", "KVM gate: bisect locates a known regression");
+    bisect_demo_step.dependOn(&bisect_demo.step);
+
     const lab_smoke = b.addSystemCommand(&.{ "sh", "qa/lab_smoke.sh" });
     lab_smoke.step.dependOn(b.getInstallStep());
     const lab_smoke_step = b.step("lab-smoke", "KVM-only two-arm A/B host gate");

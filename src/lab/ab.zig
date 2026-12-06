@@ -62,6 +62,23 @@ fn mutationSetsEqual(a: scenario_mod.Arm, b: scenario_mod.Arm) bool {
     return true;
 }
 
+/// Resolve a scheduler artifact and refuse one that cannot be a scheduler
+/// before any output directory or VM exists: it must be a readable regular
+/// file inside the size bound. The arm re-checks the staged copy.
+fn resolveSchedulerArtifact(
+    io: std.Io,
+    allocator: std.mem.Allocator,
+    path: ?[]const u8,
+) !?[]const u8 {
+    const raw = path orelse return null;
+    const absolute = try common.absolutePath(io, allocator, raw);
+    const stat = std.Io.Dir.cwd().statFile(io, absolute, .{ .follow_symlinks = false }) catch
+        return error.SchedulerArtifactUnreadable;
+    if (stat.kind != .file) return error.SchedulerArtifactNotAFile;
+    if (stat.size > arm_mod.max_scheduler_bytes) return error.SchedulerArtifactTooLarge;
+    return absolute;
+}
+
 fn rowLessThan(_: void, a: decision.RunRow, b: decision.RunRow) bool {
     if (a.run != b.run) return a.run < b.run;
     if (a.arm == b.arm) return false;
@@ -95,8 +112,33 @@ pub fn run(io: std.Io, allocator: std.mem.Allocator, env: *const std.process.Env
     const candidate_sha = common.sha256File(io, candidate_kernel) catch |err| {
         return refusedText(allocator, "cannot hash the candidate kernel library: {s}", .{@errorName(err)});
     };
-    if (std.mem.eql(u8, &baseline_sha, &candidate_sha) and mutationSetsEqual(scenario.baseline, scenario.candidate)) {
-        return refusedText(allocator, "baseline and candidate are identical (same kernel library hash and mutations): nothing to compare", .{});
+    const baseline_scheduler = resolveSchedulerArtifact(io, allocator, scenario.baseline.scheduler_artifact) catch |err| {
+        return refusedText(allocator, "the baseline scheduler artifact is unusable: {s}", .{@errorName(err)});
+    };
+    const candidate_scheduler = resolveSchedulerArtifact(io, allocator, scenario.candidate.scheduler_artifact) catch |err| {
+        return refusedText(allocator, "the candidate scheduler artifact is unusable: {s}", .{@errorName(err)});
+    };
+    const baseline_scheduler_sha: ?[]const u8 = if (baseline_scheduler) |path| blk: {
+        const digest = common.sha256File(io, path) catch |err| {
+            return refusedText(allocator, "cannot hash the baseline scheduler artifact: {s}", .{@errorName(err)});
+        };
+        break :blk try allocator.dupe(u8, &digest);
+    } else null;
+    const candidate_scheduler_sha: ?[]const u8 = if (candidate_scheduler) |path| blk: {
+        const digest = common.sha256File(io, path) catch |err| {
+            return refusedText(allocator, "cannot hash the candidate scheduler artifact: {s}", .{@errorName(err)});
+        };
+        break :blk try allocator.dupe(u8, &digest);
+    } else null;
+
+    const same_scheduler = if (baseline_scheduler_sha != null and candidate_scheduler_sha != null)
+        std.mem.eql(u8, baseline_scheduler_sha.?, candidate_scheduler_sha.?)
+    else
+        baseline_scheduler_sha == null and candidate_scheduler_sha == null;
+    if (std.mem.eql(u8, &baseline_sha, &candidate_sha) and
+        mutationSetsEqual(scenario.baseline, scenario.candidate) and same_scheduler)
+    {
+        return refusedText(allocator, "baseline and candidate are identical (same kernel library hash, mutations and scheduler): nothing to compare", .{});
     }
 
     const guest_bin = try common.absolutePath(io, allocator, backend_info.guest_bin);
@@ -154,6 +196,8 @@ pub fn run(io: std.Io, allocator: std.mem.Allocator, env: *const std.process.Env
                 .kernel_sha256 = if (arm_kind == .baseline) baseline_sha else candidate_sha,
                 .guest_sha256 = guest_sha,
                 .workload_sha256 = workload_sha,
+                .scheduler_artifact = if (arm_kind == .baseline) baseline_scheduler else candidate_scheduler,
+                .scheduler_sha256 = if (arm_kind == .baseline) baseline_scheduler_sha else candidate_scheduler_sha,
                 .name_tag = tag,
             });
             const row = switch (result) {

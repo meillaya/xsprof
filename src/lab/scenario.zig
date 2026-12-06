@@ -24,7 +24,7 @@ pub const max_mutations = 8;
 pub const max_mutation_id_len = 64;
 pub const max_sysctl_key_len = 128;
 pub const max_sysctl_value_len = 32;
-pub const max_tracepoints = 3;
+pub const max_tracepoints = 4;
 pub const max_tracepoint_len = 64;
 pub const max_threads: u32 = 64;
 pub const min_period_us: u32 = 100;
@@ -33,11 +33,15 @@ pub const max_seconds: u32 = 600;
 pub const max_warmup_seconds: u32 = 600;
 pub const max_missed_deadline_max: u64 = 1_000_000_000;
 pub const max_regression_pct: u32 = 1000;
+pub const max_pair_delta_jiffies: u32 = 10_000;
+pub const min_cgroup_us: u32 = 1_000;
+pub const max_cgroup_us: u32 = 1_000_000;
 
 pub const supported_tracepoints = [_][]const u8{
     "sched/sched_switch",
     "sched/sched_wakeup",
     "sched/sched_migrate_task",
+    "sched/sched_stat_wait",
 };
 
 pub const sysctl_prefixes = [_][]const u8{ "kernel.sched_", "vm." };
@@ -65,6 +69,23 @@ pub const Mutation = struct {
 pub const Arm = struct {
     kernel_lib: []const u8,
     mutations: []const Mutation,
+    /// Optional guest-only sched_ext scheduler object mounted into this arm's
+    /// VM. The host hashes it and copies it to the share; only the guest agent
+    /// loads it. `null` means the kernel's default scheduler classes.
+    scheduler_artifact: ?[]const u8 = null,
+};
+
+/// Named measurement profiles. `periodic` is the existing single-sleeper
+/// wake-to-run case; the others add contention that a real workload sees.
+pub const Profile = enum {
+    periodic,
+    interactive_under_load,
+    wake_all,
+    cgroup_quota,
+
+    pub fn name(self: Profile) []const u8 {
+        return @tagName(self);
+    }
 };
 
 pub const Workload = struct {
@@ -73,6 +94,26 @@ pub const Workload = struct {
     seconds: u32,
     warmup_seconds: u32,
     load_threads: u32,
+    fork_storm: u32 = 0,
+    profile: Profile = .periodic,
+    /// cgroup v2 `cpu.max` quota and period in microseconds. Both are required
+    /// together and only meaningful for the `cgroup_quota` profile.
+    cgroup_quota_us: ?u32 = null,
+    cgroup_period_us: ?u32 = null,
+};
+
+/// How guest-reported host steal time gates the statistical comparison.
+///
+/// Gating is on by default: a pair whose two arms were descheduled by the host
+/// by very different amounts is dropped rather than allowed to pose as a
+/// scheduler regression. `max_pair_delta_jiffies = 0` restores the pre-2.2
+/// behaviour of comparing every pair.
+pub const default_max_pair_delta_jiffies: u32 = 4;
+pub const default_min_clean_pairs: u32 = 2;
+
+pub const StealPolicy = struct {
+    max_pair_delta_jiffies: u32 = default_max_pair_delta_jiffies,
+    min_clean_pairs: u32 = default_min_clean_pairs,
 };
 
 pub const Capture = struct {
@@ -96,6 +137,7 @@ pub const Scenario = struct {
     workload: Workload,
     capture: ?Capture,
     decide: Decide,
+    steal_policy: StealPolicy = .{},
 
     pub fn deinit(self: *Scenario) void {
         self.arena.deinit();
@@ -218,6 +260,19 @@ fn isSysctlValue(text: []const u8) bool {
     return true;
 }
 
+/// The scheduler path is echoed into the guest's shell script and resolved on
+/// the host. Restrict it to characters that are inert in a single-quoted shell
+/// word so the marker line cannot break out of its quotes.
+fn isArtifactPath(text: []const u8) bool {
+    if (text.len == 0 or text[0] == '-') return false;
+    for (text) |c| {
+        if (std.ascii.isAlphanumeric(c)) continue;
+        if (c == '/' or c == '.' or c == '_' or c == '-') continue;
+        return false;
+    }
+    return true;
+}
+
 fn isSupportedTracepoint(text: []const u8) bool {
     for (supported_tracepoints) |candidate| {
         if (std.mem.eql(u8, text, candidate)) return true;
@@ -246,13 +301,28 @@ fn stringArray(allocator: std.mem.Allocator, value: std.json.Value, what: []cons
 
 fn parseArm(allocator: std.mem.Allocator, value: std.json.Value, what: []const u8, diag: *Diag) Error!Arm {
     const object = try expectObject(value, what, diag);
-    try checkFields(object, &.{ "kernel_lib", "mutations" }, what, diag);
+    try checkFields(object, &.{ "kernel_lib", "mutations", "scheduler_artifact" }, what, diag);
     const kernel_lib = try stringOf(try field(value, "kernel_lib", diag), what, diag);
     if (kernel_lib.len == 0 or kernel_lib.len > max_kernel_lib_len) {
         return fail(diag, "{s}.kernel_lib length {d} is outside 1..{d}", .{ what, kernel_lib.len, max_kernel_lib_len });
     }
     if (std.mem.indexOfScalar(u8, kernel_lib, 0) != null) {
         return fail(diag, "{s}.kernel_lib contains a NUL byte", .{what});
+    }
+
+    var scheduler_artifact: ?[]const u8 = null;
+    if (object.get("scheduler_artifact")) |artifact_value| {
+        const artifact = try stringOf(artifact_value, "scheduler_artifact", diag);
+        if (artifact.len == 0 or artifact.len > max_kernel_lib_len) {
+            return fail(diag, "{s}.scheduler_artifact length {d} is outside 1..{d}", .{ what, artifact.len, max_kernel_lib_len });
+        }
+        if (std.mem.indexOfScalar(u8, artifact, 0) != null) {
+            return fail(diag, "{s}.scheduler_artifact contains a NUL byte", .{what});
+        }
+        if (!isArtifactPath(artifact)) {
+            return fail(diag, "{s}.scheduler_artifact \"{s}\" may only contain letters, digits, '/', '.', '_' and '-'", .{ what, artifact });
+        }
+        scheduler_artifact = artifact;
     }
 
     var mutations: []const Mutation = &.{};
@@ -294,7 +364,7 @@ fn parseArm(allocator: std.mem.Allocator, value: std.json.Value, what: []const u
         }
         mutations = parsed;
     }
-    return .{ .kernel_lib = kernel_lib, .mutations = mutations };
+    return .{ .kernel_lib = kernel_lib, .mutations = mutations, .scheduler_artifact = scheduler_artifact };
 }
 
 /// Parse and validate one scenario document. On failure `diag` names the first
@@ -311,7 +381,7 @@ pub fn parse(allocator: std.mem.Allocator, text: []const u8, diag: *Diag) Error!
         return fail(diag, "scenario is not valid JSON", .{});
     };
     const root = try expectObject(parsed, "scenario", diag);
-    try checkFields(root, &.{ "baseline", "candidate", "capture", "decide", "runs", "schema", "vm", "workload" }, "scenario", diag);
+    try checkFields(root, &.{ "baseline", "candidate", "capture", "decide", "runs", "schema", "steal_policy", "vm", "workload" }, "scenario", diag);
 
     const schema = try stringOf(try field(parsed, "schema", diag), "schema", diag);
     if (!std.mem.eql(u8, schema, schema_version)) return fail(diag, "schema must be \"{s}\"", .{schema_version});
@@ -334,7 +404,7 @@ pub fn parse(allocator: std.mem.Allocator, text: []const u8, diag: *Diag) Error!
     const candidate = try parseArm(arena.allocator(), try field(parsed, "candidate", diag), "candidate", diag);
 
     const workload_object = try expectObject(try field(parsed, "workload", diag), "workload", diag);
-    try checkFields(workload_object, &.{ "load_threads", "period_us", "seconds", "threads", "warmup_seconds" }, "workload", diag);
+    try checkFields(workload_object, &.{ "cgroup_period_us", "cgroup_quota_us", "fork_storm", "load_threads", "period_us", "profile", "seconds", "threads", "warmup_seconds" }, "workload", diag);
     const threads_i = try intOf(try field(.{ .object = workload_object }, "threads", diag), "workload.threads", diag);
     if (threads_i < 1 or threads_i > max_threads) return fail(diag, "workload.threads must be 1..{d}", .{max_threads});
     const period_i = try intOf(try field(.{ .object = workload_object }, "period_us", diag), "workload.period_us", diag);
@@ -351,6 +421,49 @@ pub fn parse(allocator: std.mem.Allocator, text: []const u8, diag: *Diag) Error!
     else
         0;
     if (load_i < 0 or load_i > max_threads) return fail(diag, "workload.load_threads must be 0..{d}", .{max_threads});
+
+    const profile = if (workload_object.get("profile")) |value| blk: {
+        const name = try stringOf(value, "workload.profile", diag);
+        if (std.mem.eql(u8, name, "periodic")) break :blk Profile.periodic;
+        if (std.mem.eql(u8, name, "interactive_under_load")) break :blk Profile.interactive_under_load;
+        if (std.mem.eql(u8, name, "wake_all")) break :blk Profile.wake_all;
+        if (std.mem.eql(u8, name, "cgroup_quota")) break :blk Profile.cgroup_quota;
+        return fail(diag, "workload.profile \"{s}\" is not a known profile", .{name});
+    } else Profile.periodic;
+
+    const quota = if (workload_object.get("cgroup_quota_us")) |value| try intOf(value, "workload.cgroup_quota_us", diag) else null;
+    const quota_period = if (workload_object.get("cgroup_period_us")) |value| try intOf(value, "workload.cgroup_period_us", diag) else null;
+    if ((quota == null) != (quota_period == null)) {
+        return fail(diag, "workload.cgroup_quota_us and workload.cgroup_period_us must be set together", .{});
+    }
+    if (profile == .cgroup_quota and quota == null) {
+        return fail(diag, "workload.profile \"cgroup_quota\" requires cgroup_quota_us and cgroup_period_us", .{});
+    }
+    if (profile != .cgroup_quota and quota != null) {
+        return fail(diag, "workload.cgroup_quota_us is only meaningful with workload.profile \"cgroup_quota\"", .{});
+    }
+    if (quota) |value| {
+        if (value < min_cgroup_us or value > max_cgroup_us) {
+            return fail(diag, "workload.cgroup_quota_us must be {d}..{d}", .{ min_cgroup_us, max_cgroup_us });
+        }
+    }
+    if (quota_period) |value| {
+        if (value < min_cgroup_us or value > max_cgroup_us) {
+            return fail(diag, "workload.cgroup_period_us must be {d}..{d}", .{ min_cgroup_us, max_cgroup_us });
+        }
+    }
+    if (quota != null and quota.? >= quota_period.?) {
+        return fail(diag, "workload.cgroup_quota_us must be below cgroup_period_us to throttle", .{});
+    }
+    const storm_i = if (workload_object.get("fork_storm")) |value| try intOf(value, "workload.fork_storm", diag) else 0;
+    if (storm_i < 0 or storm_i > max_threads) return fail(diag, "workload.fork_storm must be 0..{d}", .{max_threads});
+    if (profile == .interactive_under_load and load_i == 0 and storm_i == 0) {
+        return fail(diag, "workload.profile \"interactive_under_load\" needs load_threads >= 1 or fork_storm >= 1", .{});
+    }
+    if (profile == .wake_all) {
+        if (threads_i < 2) return fail(diag, "workload.profile \"wake_all\" needs threads >= 2", .{});
+        if (period_i > 200) return fail(diag, "workload.profile \"wake_all\" needs period_us <= 200", .{});
+    }
 
     var capture: ?Capture = null;
     if (root.get("capture")) |capture_value| {
@@ -372,6 +485,28 @@ pub fn parse(allocator: std.mem.Allocator, text: []const u8, diag: *Diag) Error!
             if (std.mem.eql(u8, tracepoint, "sched/sched_switch")) has_switch = true;
         }
         if (!has_switch) return fail(diag, "capture.tracepoints must include sched/sched_switch", .{});
+        var has_wait = false;
+        for (tracepoints) |tracepoint| {
+            if (std.mem.eql(u8, tracepoint, "sched/sched_stat_wait")) has_wait = true;
+        }
+        // sched_stat_wait only fires when the kernel's schedstats are on, and
+        // that is a runtime sysctl. Requiring it as a declared, restored
+        // mutation keeps the guest's only writes explicit.
+        if (has_wait) {
+            for ([_]struct { name: []const u8, arm: Arm }{
+                .{ .name = "baseline", .arm = baseline },
+                .{ .name = "candidate", .arm = candidate },
+            }) |entry| {
+                var enabled = false;
+                for (entry.arm.mutations) |mutation| {
+                    if (std.mem.eql(u8, mutation.key, "kernel.sched_schedstats") and
+                        std.mem.eql(u8, mutation.value, "1")) enabled = true;
+                }
+                if (!enabled) {
+                    return fail(diag, "capture of sched/sched_stat_wait requires {s}.mutations to set kernel.sched_schedstats to 1 (schedstats are off by default)", .{entry.name});
+                }
+            }
+        }
         capture = .{ .tracepoints = tracepoints };
     }
 
@@ -390,6 +525,29 @@ pub fn parse(allocator: std.mem.Allocator, text: []const u8, diag: *Diag) Error!
     else
         null;
 
+    var steal_policy: StealPolicy = .{};
+    if (root.get("steal_policy")) |policy_value| {
+        const policy_object = try expectObject(policy_value, "steal_policy", diag);
+        try checkFields(policy_object, &.{ "max_pair_delta_jiffies", "min_clean_pairs" }, "steal_policy", diag);
+        var max_delta: i64 = default_max_pair_delta_jiffies;
+        if (policy_object.get("max_pair_delta_jiffies")) |value| {
+            max_delta = try intOf(value, "steal_policy.max_pair_delta_jiffies", diag);
+            if (max_delta < 0 or max_delta > max_pair_delta_jiffies) {
+                return fail(diag, "steal_policy.max_pair_delta_jiffies must be 0..{d}", .{max_pair_delta_jiffies});
+            }
+        }
+        // A single-run scenario can never satisfy a two-pair default; clamp the
+        // default to the run count so the policy stays satisfiable.
+        var min_clean: i64 = @min(default_min_clean_pairs, runs_i);
+        if (policy_object.get("min_clean_pairs")) |value| {
+            min_clean = try intOf(value, "steal_policy.min_clean_pairs", diag);
+            if (min_clean < 1 or min_clean > runs_i) {
+                return fail(diag, "steal_policy.min_clean_pairs must be 1..{d} (the run count)", .{runs_i});
+            }
+        }
+        steal_policy = .{ .max_pair_delta_jiffies = @intCast(max_delta), .min_clean_pairs = @intCast(min_clean) };
+    }
+
     return .{
         .arena = arena,
         .runs = @intCast(runs_i),
@@ -404,6 +562,10 @@ pub fn parse(allocator: std.mem.Allocator, text: []const u8, diag: *Diag) Error!
             .seconds = @intCast(seconds_i),
             .warmup_seconds = @intCast(warmup_i),
             .load_threads = @intCast(load_i),
+            .fork_storm = @intCast(storm_i),
+            .profile = profile,
+            .cgroup_quota_us = if (quota) |value| @intCast(value) else null,
+            .cgroup_period_us = if (quota_period) |value| @intCast(value) else null,
         },
         .capture = capture,
         .decide = .{
@@ -411,15 +573,20 @@ pub fn parse(allocator: std.mem.Allocator, text: []const u8, diag: *Diag) Error!
             .missed_deadline_max = @intCast(missed_i),
             .throughput_min_ratio = throughput,
         },
+        .steal_policy = steal_policy,
     };
 }
 
-fn armValue(arm: Arm, mutations: []json.Value, entries: *[2]json.Entry) json.Value {
+fn armValue(arm: Arm, mutations: []json.Value, entries: *[3]json.Entry) json.Value {
     var count: usize = 0;
     entries[count] = .{ .key = "kernel_lib", .value = .{ .string = arm.kernel_lib } };
     count += 1;
     if (arm.mutations.len != 0) {
         entries[count] = .{ .key = "mutations", .value = .{ .array = mutations[0..arm.mutations.len] } };
+        count += 1;
+    }
+    if (arm.scheduler_artifact) |artifact| {
+        entries[count] = .{ .key = "scheduler_artifact", .value = .{ .string = artifact } };
         count += 1;
     }
     return .{ .object = entries[0..count] };
@@ -450,8 +617,8 @@ pub fn writeCanonical(w: *Writer, scenario: Scenario) Writer.Error!void {
         };
         candidate_mutation_values[index] = .{ .object = &candidate_mutation_entries[index] };
     }
-    var baseline_entries: [2]json.Entry = undefined;
-    var candidate_entries: [2]json.Entry = undefined;
+    var baseline_entries: [3]json.Entry = undefined;
+    var candidate_entries: [3]json.Entry = undefined;
     var decide_entries: [3]json.Entry = undefined;
     var decide_count: usize = 0;
     decide_entries[decide_count] = .{ .key = "missed_deadline_max", .value = .{ .unsigned = scenario.decide.missed_deadline_max } };
@@ -462,13 +629,34 @@ pub fn writeCanonical(w: *Writer, scenario: Scenario) Writer.Error!void {
     }
     decide_entries[decide_count] = .{ .key = "wakeup_p99_max_regression_pct", .value = .{ .unsigned = scenario.decide.wakeup_p99_max_regression_pct } };
     decide_count += 1;
-    var workload_entries = [_]json.Entry{
-        .{ .key = "load_threads", .value = .{ .unsigned = scenario.workload.load_threads } },
-        .{ .key = "period_us", .value = .{ .unsigned = scenario.workload.period_us } },
-        .{ .key = "seconds", .value = .{ .unsigned = scenario.workload.seconds } },
-        .{ .key = "threads", .value = .{ .unsigned = scenario.workload.threads } },
-        .{ .key = "warmup_seconds", .value = .{ .unsigned = scenario.workload.warmup_seconds } },
-    };
+    var workload_entries: [9]json.Entry = undefined;
+    var workload_count: usize = 0;
+    if (scenario.workload.cgroup_period_us) |value| {
+        workload_entries[workload_count] = .{ .key = "cgroup_period_us", .value = .{ .unsigned = value } };
+        workload_count += 1;
+    }
+    if (scenario.workload.cgroup_quota_us) |value| {
+        workload_entries[workload_count] = .{ .key = "cgroup_quota_us", .value = .{ .unsigned = value } };
+        workload_count += 1;
+    }
+    if (scenario.workload.fork_storm != 0) {
+        workload_entries[workload_count] = .{ .key = "fork_storm", .value = .{ .unsigned = scenario.workload.fork_storm } };
+        workload_count += 1;
+    }
+    workload_entries[workload_count] = .{ .key = "load_threads", .value = .{ .unsigned = scenario.workload.load_threads } };
+    workload_count += 1;
+    workload_entries[workload_count] = .{ .key = "period_us", .value = .{ .unsigned = scenario.workload.period_us } };
+    workload_count += 1;
+    if (scenario.workload.profile != .periodic) {
+        workload_entries[workload_count] = .{ .key = "profile", .value = .{ .string = scenario.workload.profile.name() } };
+        workload_count += 1;
+    }
+    workload_entries[workload_count] = .{ .key = "seconds", .value = .{ .unsigned = scenario.workload.seconds } };
+    workload_count += 1;
+    workload_entries[workload_count] = .{ .key = "threads", .value = .{ .unsigned = scenario.workload.threads } };
+    workload_count += 1;
+    workload_entries[workload_count] = .{ .key = "warmup_seconds", .value = .{ .unsigned = scenario.workload.warmup_seconds } };
+    workload_count += 1;
     var vm_entries = [_]json.Entry{
         .{ .key = "cpus", .value = .{ .unsigned = scenario.cpus } },
         .{ .key = "image", .value = .{ .string = scenario.image } },
@@ -476,7 +664,17 @@ pub fn writeCanonical(w: *Writer, scenario: Scenario) Writer.Error!void {
     };
     var tracepoint_values: [max_tracepoints]json.Value = undefined;
     var capture_entry: [1]json.Entry = undefined;
-    var top: [8]json.Entry = undefined;
+    var steal_entries: [2]json.Entry = undefined;
+    var steal_count: usize = 0;
+    if (scenario.steal_policy.max_pair_delta_jiffies != default_max_pair_delta_jiffies) {
+        steal_entries[steal_count] = .{ .key = "max_pair_delta_jiffies", .value = .{ .unsigned = scenario.steal_policy.max_pair_delta_jiffies } };
+        steal_count += 1;
+    }
+    if (scenario.steal_policy.min_clean_pairs != default_min_clean_pairs) {
+        steal_entries[steal_count] = .{ .key = "min_clean_pairs", .value = .{ .unsigned = scenario.steal_policy.min_clean_pairs } };
+        steal_count += 1;
+    }
+    var top: [9]json.Entry = undefined;
     var n: usize = 0;
     top[n] = .{ .key = "baseline", .value = armValue(scenario.baseline, &baseline_mutation_values, &baseline_entries) };
     n += 1;
@@ -496,9 +694,13 @@ pub fn writeCanonical(w: *Writer, scenario: Scenario) Writer.Error!void {
     n += 1;
     top[n] = .{ .key = "schema", .value = .{ .string = schema_version } };
     n += 1;
+    if (steal_count != 0) {
+        top[n] = .{ .key = "steal_policy", .value = .{ .object = steal_entries[0..steal_count] } };
+        n += 1;
+    }
     top[n] = .{ .key = "vm", .value = .{ .object = &vm_entries } };
     n += 1;
-    top[n] = .{ .key = "workload", .value = .{ .object = &workload_entries } };
+    top[n] = .{ .key = "workload", .value = .{ .object = workload_entries[0..workload_count] } };
     n += 1;
     try json.write(w, .{ .object = top[0..n] });
     try w.writeByte('\n');
@@ -597,4 +799,129 @@ test "oversized scenario is refused" {
     @memset(big, ' ');
     try testing.expectError(error.InvalidScenario, parse(testing.allocator, big, &diag));
     try testing.expect(std.mem.indexOf(u8, diag.message(), "65536") != null);
+}
+
+test "profiles, steal policy and scheduler artifacts round-trip canonically" {
+    const text =
+        \\{"baseline":{"kernel_lib":"a"},"candidate":{"kernel_lib":"a","scheduler_artifact":"/srv/scx/scx_bpfland"},"decide":{"missed_deadline_max":0,"wakeup_p99_max_regression_pct":10},"runs":3,"schema":"xsprof/ab-scenario/v1","steal_policy":{"max_pair_delta_jiffies":6,"min_clean_pairs":3},"vm":{"cpus":4,"image":"alpine","memory_mib":2048},"workload":{"cgroup_period_us":200000,"cgroup_quota_us":100000,"load_threads":2,"period_us":1000,"profile":"cgroup_quota","seconds":5,"threads":4,"warmup_seconds":1}}
+    ;
+    var diag: Diag = .{};
+    var scenario = try parse(testing.allocator, text, &diag);
+    defer scenario.deinit();
+    try testing.expectEqual(Profile.cgroup_quota, scenario.workload.profile);
+    try testing.expectEqual(@as(?u32, 100000), scenario.workload.cgroup_quota_us);
+    try testing.expectEqual(@as(u32, 6), scenario.steal_policy.max_pair_delta_jiffies);
+    try testing.expectEqual(@as(u32, 3), scenario.steal_policy.min_clean_pairs);
+    try testing.expectEqualStrings("/srv/scx/scx_bpfland", scenario.candidate.scheduler_artifact.?);
+    try testing.expect(scenario.baseline.scheduler_artifact == null);
+
+    var buffer: [max_scenario_bytes + 128]u8 = undefined;
+    var w = Writer.fixed(&buffer);
+    try writeCanonical(&w, scenario);
+    try testing.expectEqualStrings(text ++ "\n", w.buffered());
+}
+
+test "existing fixtures keep their canonical bytes when nothing new is set" {
+    const fixture = try readFixture(testing.allocator, "fixtures/ab/smoke.scenario.json");
+    defer testing.allocator.free(fixture);
+    var diag: Diag = .{};
+    var scenario = try parse(testing.allocator, fixture, &diag);
+    defer scenario.deinit();
+    try testing.expectEqual(Profile.periodic, scenario.workload.profile);
+    try testing.expectEqual(@as(u32, 0), scenario.steal_policy.max_pair_delta_jiffies);
+    try testing.expectEqual(@as(u32, 1), scenario.steal_policy.min_clean_pairs);
+    try testing.expect(scenario.baseline.scheduler_artifact == null);
+    var buffer: [max_scenario_bytes + 128]u8 = undefined;
+    var w = Writer.fixed(&buffer);
+    try writeCanonical(&w, scenario);
+    try testing.expectEqualStrings(fixture, w.buffered());
+}
+
+test "profile and cgroup contradictions fail closed" {
+    var diag: Diag = .{};
+    const template = "{{\"baseline\":{{\"kernel_lib\":\"a\"}},\"candidate\":{{\"kernel_lib\":\"b\"}},\"decide\":{{\"missed_deadline_max\":0,\"wakeup_p99_max_regression_pct\":5}},\"runs\":3,\"schema\":\"xsprof/ab-scenario/v1\",\"vm\":{{\"cpus\":2,\"image\":\"alpine\",\"memory_mib\":1024}},\"workload\":{s}}}";
+
+    const unknown = try std.fmt.allocPrint(testing.allocator, template, .{"{\"period_us\":1000,\"profile\":\"bogus\",\"seconds\":2,\"threads\":2,\"warmup_seconds\":0}"});
+    defer testing.allocator.free(unknown);
+    try testing.expectError(error.InvalidScenario, parse(testing.allocator, unknown, &diag));
+    try testing.expect(std.mem.indexOf(u8, diag.message(), "not a known profile") != null);
+
+    const missing_quota = try std.fmt.allocPrint(testing.allocator, template, .{"{\"period_us\":1000,\"profile\":\"cgroup_quota\",\"seconds\":2,\"threads\":2,\"warmup_seconds\":0}"});
+    defer testing.allocator.free(missing_quota);
+    try testing.expectError(error.InvalidScenario, parse(testing.allocator, missing_quota, &diag));
+    try testing.expect(std.mem.indexOf(u8, diag.message(), "cgroup_quota is only meaningful") != null or
+        std.mem.indexOf(u8, diag.message(), "requires cgroup_quota_us") != null);
+
+    const stray_quota = try std.fmt.allocPrint(testing.allocator, template, .{"{\"cgroup_period_us\":200000,\"cgroup_quota_us\":100000,\"period_us\":1000,\"seconds\":2,\"threads\":2,\"warmup_seconds\":0}"});
+    defer testing.allocator.free(stray_quota);
+    try testing.expectError(error.InvalidScenario, parse(testing.allocator, stray_quota, &diag));
+    try testing.expect(std.mem.indexOf(u8, diag.message(), "only meaningful") != null);
+
+    const thin_herd = try std.fmt.allocPrint(testing.allocator, template, .{"{\"period_us\":1000,\"profile\":\"wake_all\",\"seconds\":2,\"threads\":1,\"warmup_seconds\":0}"});
+    defer testing.allocator.free(thin_herd);
+    try testing.expectError(error.InvalidScenario, parse(testing.allocator, thin_herd, &diag));
+    try testing.expect(std.mem.indexOf(u8, diag.message(), "threads >= 2") != null);
+}
+
+test "an unsafe scheduler artifact path is refused" {
+    var diag: Diag = .{};
+    const text = "{\"baseline\":{\"kernel_lib\":\"a\",\"scheduler_artifact\":\"/srv/$(id)\"} ,\"candidate\":{\"kernel_lib\":\"b\"},\"decide\":{\"missed_deadline_max\":0,\"wakeup_p99_max_regression_pct\":5},\"runs\":3,\"schema\":\"xsprof/ab-scenario/v1\",\"vm\":{\"cpus\":2,\"image\":\"alpine\",\"memory_mib\":1024},\"workload\":{\"period_us\":1000,\"seconds\":2,\"threads\":2,\"warmup_seconds\":0}}";
+    try testing.expectError(error.InvalidScenario, parse(testing.allocator, text, &diag));
+    try testing.expect(std.mem.indexOf(u8, diag.message(), "may only contain") != null);
+}
+
+test "every committed fixture round-trips through the canonical writer" {
+    const fixtures = [_][]const u8{
+        "fixtures/ab/smoke.scenario.json",
+        "fixtures/ab/contention.scenario.json",
+        "fixtures/ab/sched-ext.scenario.json",
+    };
+    for (fixtures) |path| {
+        const text = try readFixture(testing.allocator, path);
+        defer testing.allocator.free(text);
+        var diag: Diag = .{};
+        var scenario = parse(testing.allocator, text, &diag) catch |err| {
+            std.debug.print("{s}: {s}\n", .{ path, diag.message() });
+            return err;
+        };
+        defer scenario.deinit();
+        var buffer: [max_scenario_bytes + 128]u8 = undefined;
+        var w = Writer.fixed(&buffer);
+        try writeCanonical(&w, scenario);
+        try testing.expectEqualStrings(text, w.buffered());
+    }
+}
+
+test "interactive_under_load requires load threads" {
+    var diag: Diag = .{};
+    const template = "{\"baseline\":{\"kernel_lib\":\"a\"},\"candidate\":{\"kernel_lib\":\"b\"},\"decide\":{\"missed_deadline_max\":0,\"wakeup_p99_max_regression_pct\":5},\"runs\":3,\"schema\":\"xsprof/ab-scenario/v1\",\"vm\":{\"cpus\":2,\"image\":\"alpine\",\"memory_mib\":1024},\"workload\":{\"period_us\":1000,\"profile\":\"interactive_under_load\",\"seconds\":2,\"threads\":2,\"warmup_seconds\":0}}";
+    try testing.expectError(error.InvalidScenario, parse(testing.allocator, template, &diag));
+    try testing.expect(std.mem.indexOf(u8, diag.message(), "load_threads >= 1") != null);
+
+    const with_load = try std.mem.replaceOwned(u8, testing.allocator, template, "\"profile\":\"interactive_under_load\"", "\"load_threads\":2,\"profile\":\"interactive_under_load\"");
+    defer testing.allocator.free(with_load);
+    var scenario = try parse(testing.allocator, with_load, &diag);
+    defer scenario.deinit();
+    try testing.expectEqual(Profile.interactive_under_load, scenario.workload.profile);
+}
+
+test "measuring runqueue wait requires an explicit schedstats mutation" {
+    var diag: Diag = .{};
+    const without =
+        \\{"baseline":{"kernel_lib":"a"},"candidate":{"kernel_lib":"b"},"capture":{"tracepoints":["sched/sched_switch","sched/sched_stat_wait"]},"decide":{"missed_deadline_max":0,"wakeup_p99_max_regression_pct":5},"runs":3,"schema":"xsprof/ab-scenario/v1","vm":{"cpus":2,"image":"alpine","memory_mib":1024},"workload":{"period_us":1000,"seconds":2,"threads":2,"warmup_seconds":0}}
+    ;
+    try testing.expectError(error.InvalidScenario, parse(testing.allocator, without, &diag));
+    try testing.expect(std.mem.indexOf(u8, diag.message(), "sched_schedstats") != null);
+
+    const with = try std.mem.replaceOwned(
+        u8,
+        testing.allocator,
+        without,
+        "\"kernel_lib\":\"a\"",
+        "\"kernel_lib\":\"a\",\"mutations\":[{\"id\":\"m1\",\"key\":\"kernel.sched_schedstats\",\"kind\":\"sysctl\",\"value\":\"1\"}]",
+    );
+    defer testing.allocator.free(with);
+    // Only the baseline is satisfied: the candidate still has to declare it.
+    try testing.expectError(error.InvalidScenario, parse(testing.allocator, with, &diag));
+    try testing.expect(std.mem.indexOf(u8, diag.message(), "candidate") != null);
 }

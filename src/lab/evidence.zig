@@ -6,6 +6,7 @@
 //! this module never invents a metric.
 
 const std = @import("std");
+const attribution = @import("attribution.zig");
 const decision = @import("decision.zig");
 const json = @import("../core/json.zig");
 const scenario_mod = @import("scenario.zig");
@@ -32,6 +33,9 @@ pub const GuestFacts = struct {
     agent_sha256: []const u8,
     cmdline: []const u8,
     mutations: []const MutationFact,
+    /// Hex SHA-256 of the staged sched_ext scheduler, or "" when this arm ran
+    /// the kernel's default scheduler classes.
+    scheduler_artifact_sha256: []const u8 = "",
 };
 
 fn writeBytes(io: std.Io, path: []const u8, bytes: []const u8) !void {
@@ -79,6 +83,7 @@ pub fn writeGuest(io: std.Io, allocator: std.mem.Allocator, run_dir: []const u8,
         .{ .key = "kernel_sha256", .value = .{ .string = facts.kernel_sha256 } },
         .{ .key = "mutations", .value = .{ .array = mutation_values } },
         .{ .key = "run", .value = .{ .unsigned = facts.run } },
+        .{ .key = "scheduler_artifact_sha256", .value = .{ .string = facts.scheduler_artifact_sha256 } },
         .{ .key = "vm", .value = .{ .string = facts.vm } },
         .{ .key = "workload_sha256", .value = .{ .string = facts.workload_sha256 } },
     } });
@@ -99,11 +104,13 @@ pub fn writeEvidence(io: std.Io, allocator: std.mem.Allocator, lab_dir: []const 
             .{ .key = "kernel_sha256", .value = .{ .string = row.kernel_sha256 } },
             .{ .key = "max_us", .value = .{ .unsigned = row.max_us } },
             .{ .key = "missed", .value = .{ .unsigned = row.missed } },
+            .{ .key = "outlier_count", .value = .{ .unsigned = row.outliers.len } },
             .{ .key = "p50_us", .value = .{ .unsigned = row.p50_us } },
             .{ .key = "p999_us", .value = .{ .unsigned = row.p999_us } },
             .{ .key = "p99_us", .value = .{ .unsigned = row.p99_us } },
             .{ .key = "run", .value = .{ .unsigned = row.run } },
             .{ .key = "samples", .value = .{ .unsigned = row.samples } },
+            .{ .key = "steal_delta_jiffies", .value = optUint(row.steal_delta_jiffies) },
             .{ .key = "workload_sha256", .value = .{ .string = row.workload_sha256 } },
         } });
         try text.writer.writeByte('\n');
@@ -128,6 +135,10 @@ fn optFloat(value: ?f64) json.Value {
     return if (value) |number| .{ .float = number } else .nul;
 }
 
+fn optUint(value: ?u64) json.Value {
+    return if (value) |number| .{ .unsigned = number } else .nul;
+}
+
 /// `lab/compare.json`: the per-metric deltas, the baseline noise floor, the
 /// scenario thresholds, and the decision.
 pub fn writeCompare(io: std.Io, allocator: std.mem.Allocator, lab_dir: []const u8, scenario: scenario_mod.Scenario, report: decision.Report) !void {
@@ -149,6 +160,13 @@ pub fn writeCompare(io: std.Io, allocator: std.mem.Allocator, lab_dir: []const u
         .{ .key = "throughput_min_ratio", .value = optFloat(scenario.decide.throughput_min_ratio) },
         .{ .key = "wakeup_p99_max_regression_pct", .value = .{ .unsigned = scenario.decide.wakeup_p99_max_regression_pct } },
     };
+    const steal = [_]json.Entry{
+        .{ .key = "clean_pairs", .value = .{ .unsigned = report.steal.clean_pairs } },
+        .{ .key = "excluded_pairs", .value = .{ .unsigned = report.steal.excluded_pairs } },
+        .{ .key = "gated", .value = .{ .boolean = report.steal.gated } },
+        .{ .key = "max_pair_delta_jiffies", .value = .{ .unsigned = report.steal.max_pair_delta_jiffies } },
+        .{ .key = "min_clean_pairs", .value = .{ .unsigned = report.steal.min_clean_pairs } },
+    };
     try json.write(&text.writer, .{ .object = &.{
         .{ .key = "baseline", .value = statsValue(report.baseline, &baseline_entries) },
         .{ .key = "candidate", .value = statsValue(report.candidate, &candidate_entries) },
@@ -160,6 +178,7 @@ pub fn writeCompare(io: std.Io, allocator: std.mem.Allocator, lab_dir: []const u
         } } },
         .{ .key = "reasons", .value = .{ .array = reason_values } },
         .{ .key = "schema", .value = .{ .string = "xsprof/ab-compare/v1" } },
+        .{ .key = "steal", .value = .{ .object = &steal } },
         .{ .key = "thresholds", .value = .{ .object = &thresholds } },
     } });
     try text.writer.writeByte('\n');
@@ -189,6 +208,14 @@ pub fn writeReport(io: std.Io, allocator: std.mem.Allocator, out_dir: []const u8
         );
     }
     try w.print("\nBaseline p99 noise floor: {d:.1}%\n", .{report.noise_p99_pct});
+    if (report.steal.gated) {
+        try w.print(
+            "Steal policy: {d} clean / {d} excluded pair(s) at a {d}-jiffy pair delta (need {d})\n",
+            .{ report.steal.clean_pairs, report.steal.excluded_pairs, report.steal.max_pair_delta_jiffies, report.steal.min_clean_pairs },
+        );
+    } else {
+        try w.print("Steal policy: off ({d} paired run(s) compared)\n", .{report.steal.clean_pairs});
+    }
     try w.print("p99 delta: {d:.1}%\n", .{report.deltas.wakeup_p99_pct});
     try w.print("Missed-deadline delta: {d}\n", .{report.deltas.missed_deadlines});
     try w.writeAll("Throughput ratio: ");
@@ -201,6 +228,23 @@ pub fn writeReport(io: std.Io, allocator: std.mem.Allocator, out_dir: []const u8
         .{ scenario.baseline.kernel_lib, scenario.candidate.kernel_lib, scenario.runs, scenario.workload.threads, scenario.workload.period_us, scenario.workload.seconds, scenario.workload.warmup_seconds, scenario.workload.load_threads },
     );
     try writeBytes(io, path, text.written());
+}
+
+/// `DIR/<arm>/run-N/attribution.json`: the worst retained wakeups joined to
+/// the guest's scheduler capture. Evidence only, never a decision input.
+pub fn writeAttribution(io: std.Io, allocator: std.mem.Allocator, run_dir: []const u8, result: attribution.Result) !void {
+    const path = try std.fmt.allocPrint(allocator, "{s}/attribution.json", .{run_dir});
+    var text = std.Io.Writer.Allocating.init(allocator);
+    defer text.deinit();
+    try attribution.write(&text.writer, result);
+    try writeBytes(io, path, text.written());
+}
+
+/// `DIR/<arm>/run-N/scheduler.json`: the guest's own verdict on the sched_ext
+/// scheduler it ran, copied through the verified guest boundary.
+pub fn writeScheduler(io: std.Io, allocator: std.mem.Allocator, run_dir: []const u8, bytes: []const u8) !void {
+    const path = try std.fmt.allocPrint(allocator, "{s}/scheduler.json", .{run_dir});
+    try writeBytes(io, path, bytes);
 }
 
 const testing = std.testing;
@@ -232,8 +276,8 @@ test "evidence row is canonical" {
     const text = try std.Io.Dir.cwd().readFileAlloc(testing.io, path, allocator, .limited(4096));
     try testing.expectEqualStrings(
         "{\"arm\":\"baseline\",\"elapsed_us\":2000000,\"kernel\":\"6.18.60\",\"kernel_sha256\":\"aa\"," ++
-            "\"max_us\":120,\"missed\":0,\"p50_us\":10,\"p999_us\":80,\"p99_us\":40,\"run\":1,\"samples\":2000," ++
-            "\"workload_sha256\":\"bb\"}\n",
+            "\"max_us\":120,\"missed\":0,\"outlier_count\":0,\"p50_us\":10,\"p999_us\":80,\"p99_us\":40,\"run\":1," ++
+            "\"samples\":2000,\"steal_delta_jiffies\":null,\"workload_sha256\":\"bb\"}\n",
         text,
     );
 }
@@ -295,6 +339,7 @@ test "compare document carries decision, deltas, noise, and thresholds" {
         .candidate = .{ .runs = 3, .samples = 1999, .missed = 0, .p50_us = 11, .p99_us = 101, .p999_us = 151, .max_us = 201 },
         .deltas = .{ .wakeup_p99_pct = 1.0, .missed_deadlines = 0, .throughput_ratio = 0.9995 },
         .noise_p99_pct = 2.0,
+        .steal = .{ .gated = false, .clean_pairs = 3, .excluded_pairs = 0, .max_pair_delta_jiffies = 0, .min_clean_pairs = 1 },
     };
     try writeCompare(testing.io, allocator, root, scenario, report);
     const path = try std.fmt.allocPrint(allocator, "{s}/compare.json", .{root});

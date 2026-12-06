@@ -1,0 +1,19 @@
+diff --git a/scheds/rust/scx_bpfland/src/bpf/main.bpf.c b/scheds/rust/scx_bpfland/src/bpf/main.bpf.c
+index 01df52065..f043c3190 100644
+--- a/scheds/rust/scx_bpfland/src/bpf/main.bpf.c
++++ b/scheds/rust/scx_bpfland/src/bpf/main.bpf.c
+@@ -362,7 +362,13 @@ static inline bool cpus_share_cache(s32 this_cpu, s32 that_cpu)
+ 	if (!is_cpu_valid(this_cpu) || !is_cpu_valid(that_cpu))
+ 		return false;
+ 
+-	return cpu_llc_id(this_cpu) == cpu_llc_id(that_cpu);
++	/*
++	 * The lab kernel exposes no per-CPU sd_llc_id through BTF, so libbpf
++	 * cannot resolve that symbol and the whole object fails to load with
++	 * ENOENT. Treat CPUs as not sharing an LLC: the scheduler then skips
++	 * its LLC-affinity heuristic but keeps every other decision.
++	 */
++	return false;
+ }
+ 
+ /*

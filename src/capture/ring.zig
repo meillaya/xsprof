@@ -4,7 +4,7 @@
 
 const std = @import("std");
 
-pub const RingKind = enum { switch_, wakeup, migrate, faults_minor, faults_major, faults_combined };
+pub const RingKind = enum { switch_, wakeup, migrate, stat_wait, faults_minor, faults_major, faults_combined };
 
 pub const Fields = struct {
     prev_comm: u16 = 0,
@@ -17,6 +17,8 @@ pub const Fields = struct {
     target_cpu: u16 = 0,
     orig_cpu: u16 = 0,
     dest_cpu: u16 = 0,
+    /// sched_stat_wait only: how long the task waited before it was woken.
+    delay: u16 = 0,
     valid: bool = false,
 };
 
@@ -77,6 +79,7 @@ pub fn parseFormat(text: []const u8) Fields {
         if (std.mem.eql(u8, name, "target_cpu")) fields.target_cpu = offset;
         if (std.mem.eql(u8, name, "orig_cpu")) fields.orig_cpu = offset;
         if (std.mem.eql(u8, name, "dest_cpu")) fields.dest_cpu = offset;
+        if (std.mem.eql(u8, name, "delay")) fields.delay = offset;
     }
     return fields;
 }
@@ -123,7 +126,9 @@ pub fn openRing(kind: RingKind, cpu: u32, id: u64, fields: Fields, ring_pages: u
             @as(u64, std.os.linux.PERF.SAMPLE.TIME) |
             @as(u64, std.os.linux.PERF.SAMPLE.CPU) |
             @as(u64, std.os.linux.PERF.SAMPLE.RAW),
+        .flags = .{ .use_clockid = true },
         .wakeup_events_or_watermark = 1,
+        .clockid = .MONOTONIC,
     };
     if (configFor(kind)) |config| {
         attr.type = .SOFTWARE;

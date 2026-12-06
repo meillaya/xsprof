@@ -80,7 +80,7 @@ with open(os.path.join(out, "lab/evidence.jsonl"), encoding="utf-8") as handle:
         if line.strip():
             rows.append(json.loads(line))
 if len(rows) != 10:
-    raise SystemExit(f"expected 6 evidence rows, got {len(rows)}")
+    raise SystemExit(f"expected 10 evidence rows, got {len(rows)}")
 expected = [(arm, run) for run in range(1, 6) for arm in ("baseline", "candidate")]
 for index, (row, (arm, run_index)) in enumerate(zip(rows, expected)):
     if row.get("arm") != arm or row.get("run") != run_index:
@@ -109,13 +109,26 @@ for run_index in (1, 2, 3, 4, 5):
         base = os.path.join(out, arm, f"run-{run_index}")
         with open(os.path.join(base, "workload.json"), encoding="utf-8") as handle:
             workload = json.load(handle)
-        if workload.get("schema") != "xsprof/workload/v1":
+        if workload.get("schema") != "xsprof/workload/v2":
             raise SystemExit(f"{arm}/run-{run_index}: wrong workload schema")
         if workload.get("host_mutation") is not False:
             raise SystemExit(f"{arm}/run-{run_index}: host_mutation is not false")
         config = workload.get("config", {})
         if config.get("seconds") != 5 or config.get("period_us") != 1000 or config.get("threads") != 4:
             raise SystemExit(f"{arm}/run-{run_index}: workload config does not match the scenario")
+        outliers = workload.get("outliers", [])
+        if len(outliers) > 256:
+            raise SystemExit(f"{arm}/run-{run_index}: {len(outliers)} outliers exceeds the 256 cap")
+        previous = None
+        for sample in outliers:
+            if sample["late_us"] > workload["aggregate"]["max_us"]:
+                raise SystemExit(f"{arm}/run-{run_index}: an outlier exceeds the reported max")
+            if previous is not None and sample["deadline_ns"] < previous:
+                raise SystemExit(f"{arm}/run-{run_index}: outliers are not deadline-ordered")
+            previous = sample["deadline_ns"]
+        steal = workload.get("steal", {})
+        if "delta_jiffies" not in steal:
+            raise SystemExit(f"{arm}/run-{run_index}: workload.json lacks a steal delta")
         with open(os.path.join(base, "guest.json"), encoding="utf-8") as handle:
             guest = json.load(handle)
         if guest.get("arm") != arm or guest.get("run") != run_index:
@@ -136,9 +149,12 @@ if compare.get("schema") != "xsprof/ab-compare/v1":
     raise SystemExit("compare.json has the wrong schema")
 if compare.get("decision") != "PASS":
     raise SystemExit(f"decision is {compare.get('decision')}, expected PASS")
-for key in ("baseline", "candidate", "deltas", "noise", "thresholds", "reasons"):
+for key in ("baseline", "candidate", "deltas", "noise", "steal", "thresholds", "reasons"):
     if key not in compare:
         raise SystemExit(f"compare.json lacks {key}")
+steal = compare["steal"]
+if steal.get("gated") is not False and steal.get("clean_pairs", 0) < steal.get("min_clean_pairs", 1):
+    raise SystemExit("compare.json reports too few clean pairs but still decided")
 print(f"lab_smoke: PASS (p99 {compare['candidate']['p99_us']} us candidate, noise {compare['noise']['wakeup_p99_pct']}%)")
 PY
 

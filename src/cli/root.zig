@@ -4,6 +4,7 @@
 
 const std = @import("std");
 const ab_cmd = @import("ab_cmd.zig");
+const bisect_cmd = @import("bisect_cmd.zig");
 const version = @import("../core/version.zig");
 pub const Exit = @import("exit.zig").Exit;
 
@@ -12,6 +13,8 @@ pub const usage =
     \\
     \\usage:
     \\  xsprof ab SCENARIO --out DIR
+    \\  xsprof bisect --scenario S --out DIR --repo DIR --good REV --bad REV
+    \\                 --build CMD --artifact PATH [--runs N]
     \\  xsprof help
     \\  xsprof version
     \\
@@ -58,6 +61,9 @@ pub fn run(init: std.process.Init) !u8 {
     }
     if (std.mem.eql(u8, verb, "ab")) {
         return ab_cmd.cmd(init.io, arena, init.environ_map, args[2..]);
+    }
+    if (std.mem.eql(u8, verb, "bisect")) {
+        return bisect_cmd.cmd(init.io, arena, init.environ_map, args[2..]);
     }
     var buffer: [512]u8 = undefined;
     var err = std.Io.File.Writer.init(.stderr(), init.io, &buffer);

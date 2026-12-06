@@ -6,16 +6,21 @@ const Exit = @import("exit.zig").Exit;
 
 const usage =
     \\xsprof ab SCENARIO --out DIR
-    \\SCENARIO is an xsprof/ab-scenario/v1 JSON file (fixtures/ab/ has one).
+    \\SCENARIO is an xsprof/ab-scenario/v1 JSON file (fixtures/ab/ has three).
+    \\The scenario picks the workload profile (periodic, interactive_under_load,
+    \\wake_all, cgroup_quota), an optional capture window, an optional sched_ext
+    \\scheduler per arm, and an optional steal-time policy.
     \\--out DIR must not exist. Per-run evidence:
-    \\  DIR/baseline/run-N/workload.json
-    \\  DIR/baseline/run-N/guest.json
-    \\  DIR/baseline/run-N/window.ndjson   (only when capture is declared)
-    \\  DIR/candidate/run-N/{workload.json,guest.json[,window.ndjson]}
+    \\  DIR/baseline/run-N/workload.json    xsprof/workload/v2 metrics + outliers
+    \\  DIR/baseline/run-N/guest.json       kernel identity, hashes, mutation ledger
+    \\  DIR/baseline/run-N/window.ndjson    only when capture is declared
+    \\  DIR/baseline/run-N/attribution.json only when capture and outliers exist
+    \\  DIR/baseline/run-N/scheduler.json   only when the arm declares a scheduler
+    \\  DIR/candidate/run-N/{...same set...}
     \\Aggregate evidence:
     \\  DIR/lab/scenario.json     canonical scenario
     \\  DIR/lab/evidence.jsonl    one row per arm/run
-    \\  DIR/lab/compare.json      deltas, noise floor, thresholds, decision
+    \\  DIR/lab/compare.json      deltas, noise floor, steal pairs, decision
     \\  DIR/report.md             short human report
     \\
     \\Exit codes: 0 PASS, 1 FAIL, 2 usage, 3 INCONCLUSIVE, 4 REFUSE.

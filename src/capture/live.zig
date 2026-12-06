@@ -48,7 +48,7 @@ pub const RingCoverage = struct {
     }
 };
 
-pub const collector_count = 4;
+pub const collector_count = 5;
 
 /// Per-collector coverage in canonical (ascending key) name order. An
 /// `expected == 0` collector was not declared by the capture options and is
@@ -57,6 +57,7 @@ pub const Coverage = struct {
     page_faults: RingCoverage = .{},
     sched_migrate: RingCoverage = .{},
     sched_switch: RingCoverage = .{},
+    sched_wait: RingCoverage = .{},
     sched_wakeup: RingCoverage = .{},
 
     /// READY only when every declared collector is fully up.
@@ -165,6 +166,9 @@ pub const Options = struct {
     ring_pages: u16 = default_ring_pages,
     wakeups: bool = true,
     migrations: bool = true,
+    /// sched_stat_wait: measured runqueue wait, so attribution can report how
+    /// long a task waited instead of inferring it from a missing dispatch.
+    waits: bool = false,
     faults: bool = true,
 };
 
@@ -347,6 +351,13 @@ fn probeLinux(io: std.Io, allocator: std.mem.Allocator, opts: Options) !Result {
         };
         if (coverage.sched_wakeup.reason_len == 0) coverage.sched_wakeup.cpus = 1;
     }
+    if (opts.waits) {
+        coverage.sched_wait.expected = 1;
+        probeTracepoint(io, allocator, root, "sched_stat_wait", .stat_wait) catch |err| {
+            setProbeFailure(&coverage.sched_wait, "sched_stat_wait", err);
+        };
+        if (coverage.sched_wait.reason_len == 0) coverage.sched_wait.cpus = 1;
+    }
     if (opts.migrations) {
         coverage.sched_migrate.expected = 1;
         probeTracepoint(io, allocator, root, "sched_migrate_task", .migrate) catch |err| {
@@ -421,6 +432,7 @@ pub const Capture = struct {
     root: []const u8 = "",
     switch_fields: Fields = .{},
     wakeup_fields: Fields = .{},
+    wait_fields: Fields = .{},
     migrate_fields: Fields = .{},
     /// Actual ring coverage after openReady; probe coverage is advisory.
     coverage: Coverage = .{},
@@ -520,11 +532,24 @@ fn readU32(raw: []const u8, offset: u16) u32 {
     return std.mem.readInt(u32, raw[at..][0..4], .little);
 }
 
+fn readU64(raw: []const u8, offset: u16) u64 {
+    const at: usize = offset;
+    if (at + 8 > raw.len) return 0;
+    return std.mem.readInt(u64, raw[at..][0..8], .little);
+}
+
 fn commAt(allocator: std.mem.Allocator, raw: []const u8, offset: u16) ![]const u8 {
     const at: usize = offset;
     if (at + 16 > raw.len) return "";
     const chunk = raw[at .. at + 16];
-    const end = std.mem.indexOfScalar(u8, chunk, 0) orelse chunk.len;
+    // A comm is printable ASCII and NUL padded, but the perf raw payload can
+    // carry stale bytes past the name. Stop at the first NUL or the first byte
+    // that cannot be part of a task name so the identity is stable.
+    var end: usize = 0;
+    while (end < chunk.len) : (end += 1) {
+        const c = chunk[end];
+        if (c == 0 or c < 0x20 or c > 0x7e) break;
+    }
     return allocator.dupe(u8, chunk[0..end]);
 }
 
@@ -567,7 +592,13 @@ fn emitRecord(self: *Capture, ring: *const Ring, bytes: []const u8) !void {
                     // (the importer does the same for `R+`) so `c == 0` means
                     // "left the CPU still runnable" in every capture.
                     .c = sched_state.normalizePrevState(readU32(raw, fields.prev_state)),
+                    // `comm` names the task that starts running. The task that
+                    // left the CPU goes in `detail`: its name is the only
+                    // namespace-independent way to recognise a preemption,
+                    // because tracepoint pids are reported in the initial
+                    // namespace while a guest may see its own namespace.
                     .comm = try commAt(self.batch_arena.allocator(), raw, fields.next_comm),
+                    .detail = try commAt(self.batch_arena.allocator(), raw, fields.prev_comm),
                 }),
                 .wakeup => {
                     const woken = if (pid != 0) pid else readU32(raw, fields.pid);
@@ -579,6 +610,21 @@ fn emitRecord(self: *Capture, ring: *const Ring, bytes: []const u8) !void {
                         .tid = sample.tid,
                         .a = woken,
                         .b = target_cpu,
+                        .comm = try commAt(self.batch_arena.allocator(), raw, fields.comm),
+                    });
+                },
+                .stat_wait => {
+                    // sched_stat_wait: the task named by comm/pid slept and was
+                    // then woken after `delay` nanoseconds of runnable wait.
+                    const waited = readU64(raw, fields.delay);
+                    try self.events.append(self.batch_arena.allocator(), .{
+                        .kind = .sched_stat_wait,
+                        .ts_ns = sample.ts_ns,
+                        .cpu = sample.cpu,
+                        .pid = sample.pid,
+                        .tid = sample.tid,
+                        .a = readU32(raw, fields.pid),
+                        .b = waited,
                         .comm = try commAt(self.batch_arena.allocator(), raw, fields.comm),
                     });
                 },
@@ -669,9 +715,11 @@ pub fn openReady(
     const switch_id = ring_mod.tracepointId(io, allocator, root, "sched_switch") catch return error.TracepointUnavailable;
     const wakeup_id = ring_mod.tracepointId(io, allocator, root, "sched_wakeup") catch 0;
     const migrate_id = ring_mod.tracepointId(io, allocator, root, "sched_migrate_task") catch 0;
+    const wait_id = ring_mod.tracepointId(io, allocator, root, "sched_stat_wait") catch 0;
     capture.switch_fields = ring_mod.formatFor(io, allocator, root, "sched_switch") catch return error.TracepointUnavailable;
     capture.wakeup_fields = ring_mod.formatFor(io, allocator, root, "sched_wakeup") catch .{};
     capture.migrate_fields = ring_mod.formatFor(io, allocator, root, "sched_migrate_task") catch .{};
+    capture.wait_fields = ring_mod.formatFor(io, allocator, root, "sched_stat_wait") catch .{};
 
     const cpu_count = @min(std.Thread.getCpuCount() catch 1, max_cpus);
     capture.cpus = @intCast(cpu_count);
@@ -679,13 +727,16 @@ pub fn openReady(
     coverage.sched_switch.expected = @intCast(cpu_count);
     if (opts.wakeups) coverage.sched_wakeup.expected = @intCast(cpu_count);
     if (opts.migrations) coverage.sched_migrate.expected = @intCast(cpu_count);
+    if (opts.waits) coverage.sched_wait.expected = @intCast(cpu_count);
     if (opts.faults) coverage.page_faults.expected = @intCast(cpu_count);
     if (opts.wakeups and wakeup_id == 0) coverage.sched_wakeup.setReason("tracepoint unavailable");
     if (opts.migrations and migrate_id == 0) coverage.sched_migrate.setReason("tracepoint unavailable");
+    if (opts.waits and wait_id == 0) coverage.sched_wait.setReason("tracepoint unavailable");
 
     var switch_rings: u32 = 0;
     var wakeup_rings: u32 = 0;
     var migrate_rings: u32 = 0;
+    var wait_rings: u32 = 0;
     var fault_cpus: u32 = 0;
     var cpu: u32 = 0;
     while (cpu < cpu_count) : (cpu += 1) {
@@ -703,6 +754,12 @@ pub fn openReady(
             if (ring_mod.openRing(.migrate, cpu, migrate_id, capture.migrate_fields, opts.ring_pages)) |ring| {
                 try capture.rings.append(allocator, ring);
                 migrate_rings += 1;
+            } else |_| {}
+        }
+        if (opts.waits and wait_id != 0) {
+            if (ring_mod.openRing(.stat_wait, cpu, wait_id, capture.wait_fields, opts.ring_pages)) |ring| {
+                try capture.rings.append(allocator, ring);
+                wait_rings += 1;
             } else |_| {}
         }
         if (opts.faults) {
@@ -732,6 +789,7 @@ pub fn openReady(
     setCoverageShortfall(&coverage.sched_switch, switch_rings);
     if (opts.wakeups) setCoverageShortfall(&coverage.sched_wakeup, wakeup_rings);
     if (opts.migrations) setCoverageShortfall(&coverage.sched_migrate, migrate_rings);
+    if (opts.waits) setCoverageShortfall(&coverage.sched_wait, wait_rings);
     if (opts.faults) {
         coverage.page_faults.cpus = fault_cpus;
         if (coverage.page_faults.reason_len == 0 and fault_cpus == 0) {

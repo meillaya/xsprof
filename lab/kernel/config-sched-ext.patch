@@ -1,0 +1,27 @@
+--- a/config-libkrunfw_x86_64
++++ b/config-libkrunfw_x86_64
+@@ -2433,3 +2433,24 @@
+ CONFIG_DEBUG_INFO=y
+ CONFIG_DEBUG_INFO_DWARF5=y
+ CONFIG_DEBUG_INFO_BTF=y
++
++# xsprof lab: sched_ext, so a scenario arm can load a BPF scheduler inside the
++# guest VM. Both arms of a sched_ext scenario share this one kernel library and
++# differ only by the scheduler_artifact they run.
++CONFIG_SCHED_CLASS_EXT=y
++
++# xsprof lab: sched_stat_wait, so attribution can report measured runqueue
++# wait instead of inferring it from a missing dispatch.
++CONFIG_SCHEDSTATS=y
++
++# xsprof lab: expose the kernel config in the guest (/proc/config.gz), because
++# libbpf refuses to load any object that declares a CONFIG_* __kconfig extern
++# when it cannot read a kernel config. scx_flash, scx_tickless, scx_p2dq and
++# scx_lavd each declare one, so without this they fail before creating a map.
++CONFIG_IKCONFIG=y
++CONFIG_IKCONFIG_PROC=y
++
++# xsprof lab: lavd reads cpufreq_cpu_data, and the verifier resolves per-CPU
++# ksyms through kallsyms; without both, scx_lavd fails to load.
++CONFIG_CPU_FREQ=y
++CONFIG_KALLSYMS_ALL=y

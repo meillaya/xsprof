@@ -52,13 +52,24 @@ loader and is planned for a later release.
 
 ## Variants
 
-`build.sh` builds two libraries from one recipe; they are the two arms of an
-`xsprof ab` scenario and differ only by a config overlay:
+`build.sh` builds one library per variant from one recipe; a variant differs
+only by a config overlay:
 
 | variant | preemption | HZ | output |
 | --- | --- | --- | --- |
 | baseline (default) | `PREEMPT_NONE` with `PREEMPT_DYNAMIC=y` | 250 | `build/libkrunfw/libkrunfw.so.5.5.0` |
 | candidate | static `PREEMPT=y`, `PREEMPT_DYNAMIC` off | 1000 | `build/candidate/libkrunfw/libkrunfw.so.5.5.0` |
+| sched-ext | static `PREEMPT=y`, `PREEMPT_DYNAMIC` off | 1000 | `build/sched-ext/libkrunfw/libkrunfw.so.5.5.0` |
+
+`sched-ext` is the candidate configuration plus `CONFIG_SCHED_CLASS_EXT=y` and
+`CONFIG_SCHEDSTATS=y`, `CONFIG_IKCONFIG`/`CONFIG_IKCONFIG_PROC` so the guest
+exposes `/proc/config.gz`, and `CONFIG_CPU_FREQ`/`CONFIG_KALLSYMS_ALL` for the
+per-CPU ksyms `scx_lavd` resolves. libbpf refuses any BPF object that declares a
+`CONFIG_*` `__kconfig` extern when it cannot read a kernel config, and most
+`scx` schedulers declare one, so without those options they fail before
+creating a map. A scenario arm can then load a BPF scheduler inside the guest.
+Both arms of a sched_ext scenario use this one library and differ only by the
+`scheduler_artifact` they run; `lab/scx/build.sh` builds a scheduler for it.
 
 ```sh
 lab/kernel/build.sh                    # baseline

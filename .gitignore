@@ -41,3 +41,6 @@ __pycache__/
 
 # Lab kernel build output (lab/kernel/build.sh): kernel source, venv, libs
 /lab/kernel/build/
+
+# Lab scheduler build output (lab/scx/build.sh): scx source and the scheduler
+/lab/scx/build/

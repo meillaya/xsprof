@@ -1,5 +1,175 @@
 # Changelog
 
+## 2.2.0 — 2026-12-06
+
+The three-pillar release: a sched_ext arm that works from a clean checkout,
+causal attribution, and host-noise filtering by default.
+
+### Added
+
+- `lab/kernel/build.sh --variant sched-ext`: the candidate config plus
+  `CONFIG_SCHED_CLASS_EXT=y`, so an arm can load a BPF scheduler in the guest.
+  `config-sched-ext.patch` also exposes `/proc/config.gz` (`IKCONFIG`) and the
+  per-CPU ksyms the scx schedulers resolve (`CPU_FREQ`, `KALLSYMS_ALL`). The
+  kernel build resets its disposable checkout before applying a variant's patch
+  set, and now re-reads a changed config overlay instead of silently keeping
+  the previous `.config`.
+- `lab/scx/`: builds a scheduler for that kernel. Pinned to scx v1.0.20, with
+  `vmlinux.h` generated from the lab kernel's BTF and installed into both
+  `scx_cargo` and `scx_utils` tarballs, plus one patch: LLC-affinity
+  degradation for the missing per-CPU `sd_llc_id`. Output stays in gitignored
+  `build/`.
+- Attribution now names the **preemptor**: the task that took the CPU from a
+  sample classified `preempted` (`preemptor` in `ab-attribution/v1`).
+- Measured runqueue wait: `capture.tracepoints` accepts
+  `sched/sched_stat_wait` (4 slots now), the guest records it with `--wait`,
+  and attribution reports `wait_ns`, promoting a dispatch to `runqueue_wait`
+  when the kernel measured a wait longer than a dispatch could hide. Schedstats
+  are off by default, so a scenario capturing it must declare a
+  `kernel.sched_schedstats=1` mutation on both arms; and because this kernel's
+  tracepoint carries no task name, a measurement is attributed only when
+  exactly one retained sample's window contains it. Without the tracepoint, no
+  wait is invented.
+- `workload.profile: interactive_under_load` can now use a real fork/exit storm
+  (`workload.fork_storm`) instead of spin load threads.
+- `xsprof bisect`: binary-search a linear commit range for the change that
+  regresses a scenario. Every probe builds a commit and runs a real two-arm A/B
+  with that artifact as the candidate. PASS is good, FAIL is bad, and
+  INCONCLUSIVE/REFUSE aborts instead of guessing. Writes `bisect.json` and
+  `report.md`; probe evidence stays under `step-N/`.
+- `qa/bisect_demo.sh` (`./tools/zig build bisect-demo`): builds a small
+  scheduler history with one known regression, pins a reference build from the
+  good commit as the baseline arm, and asserts bisect names that commit. It
+  requires both verdicts to appear, so a search that never sees a PASS fails.
+- `lab/scx/build.sh --variant xsprof_fifo`: the repository's own reference
+  scheduler (one global FIFO DSQ), so a scheduler-vs-scheduler A/B needs no
+  third-party download.
+- The guest mounts debugfs for sched_ext arms; `scx_lavd` needs it.
+- `CONFIG_SCHEDSTATS=y` in the sched-ext variant, so the guest exposes
+  `sched/sched_stat_wait` for measured runqueue wait.
+
+### Verified this round
+
+- `qa/sched_ext_smoke.sh` proves the scheduler lifecycle for `scx_bpfland`,
+  `scx_flash` and `scx_lavd`, each against the in-repo `xsprof_fifo` reference:
+  the two-arm run reaches a decision, both schedulers reach `enabled`, and
+  neither ejects a task.
+- All six pinned schedulers load and run on the rebuilt sched-ext kernel:
+  `xsprof_fifo`, `scx_bpfland`, `scx_flash`, `scx_p2dq`, `scx_tickless` and
+  `scx_lavd`, all with `nr_rejected` at zero. The four that had failed with an
+  unnamed `EINVAL` were not an arena or per-CPU-accessor problem: the guest
+  kernel hid its config, and libbpf turns a missing `/proc/config.gz` into
+  `-EINVAL` for any object that declares a `CONFIG_*` `__kconfig` extern.
+  `scx_lavd` then needed `CPU_FREQ` and `KALLSYMS_ALL` for its per-CPU ksyms.
+  Both lab build recipes now reset their cached checkouts, so the overlay and
+  patch set are what get built.
+
+### Changed
+
+- **Host-steal gating is on by default** (`max_pair_delta_jiffies` 4,
+  `min_clean_pairs` 2). A pair where neither arm measured steal is kept — no
+  evidence of contamination — while a pair where only one arm measured it is
+  dropped. `max_pair_delta_jiffies: 0` restores the previous behaviour.
+  `fixtures/ab/smoke.scenario.json` pins that previous behaviour explicitly so
+  the KVM gate stays comparable.
+- `qa/sched_ext_smoke.sh` defaults to this repository's kernel and scheduler
+  builds; only the guest image has to be supplied. It accepts PASS or FAIL —
+  the gate verifies the scheduler lifecycle, not that the scheduler wins.
+- `lab/scx/build.sh` resets its cached scx checkout before applying a
+  scheduler's patches, so a previous variant's patch — or an experiment left in
+  the tree — cannot leak into the build.
+- `fixtures/ab/sched-ext.scenario.json` puts both arms on the sched-ext kernel
+  library and points the candidate at a built scheduler: a scheduler A/B, not a
+  kernel A/B.
+
+## 2.1.0 — 2026-12-06
+
+Scheduler-regression lab: contention profiles, worst-wakeup attribution,
+host-steal gating, and a guest-only sched_ext arm.
+
+### Added
+
+- `xsprof/workload/v2`: the runner keeps the 256 worst wake-to-run latencies
+  (deadline, thread slot, kernel tid, CPU, `late_us`) in a fixed ring with
+  deterministic eviction, and records the guest `/proc/stat` steal delta over
+  the measured window. `v1` documents are still accepted.
+- Workload profiles: `interactive_under_load`, `wake_all` (all threads share one
+  absolute epoch, via `--aligned-start`), and `cgroup_quota` (the runner joins a
+  cgroup v2 `cpu.max` quota before `exec`). `periodic` is unchanged and default.
+- Every measured thread is named `xsprof-w<slot>`; `sched_switch` events now
+  carry the previous task's name in `detail`.
+- `lab/attribution.json`: the retained outliers joined to the guest
+  `sched_switch`/`sched_wakeup` capture by task name — not by pid, because
+  tracepoints report pids in the initial namespace while a guest may see its
+  own — and labelled `dispatched`, `runqueue_wait`, `preempted`, `migrated`, or
+  `no_capture`, with coverage and loss reported. The match window spans each
+  sample's deadline to its observed run instant. Evidence only; the decision is
+  unchanged.
+- `steal_policy`: per-pair steal deltas can exclude contaminated runs. If fewer
+  than `min_clean_pairs` survive, the decision is INCONCLUSIVE. Unmeasured steal
+  cannot be proven clean and is excluded.
+- sched_ext arms: an arm may name a `scheduler_artifact`. It is hashed, staged
+  into the arm's share, started inside the guest VM, and must reach `enabled`
+  with zero ejected tasks before and after the workload. The guest agent gained
+  `scheduler-state` to verify sysfs without any host BPF syscall.
+- `lab/evidence.jsonl` rows carry `outlier_count` and `steal_delta_jiffies`;
+  `lab/compare.json` gains a `steal` block and `guest.json` a
+  `scheduler_artifact_sha256`.
+- Fixtures `fixtures/ab/contention.scenario.json` and
+  `fixtures/ab/sched-ext.scenario.json`; every fixture round-trips through the
+  canonical writer and validates against the schema.
+- Scheduler artifact paths are restricted to an inert-in-shell charset so the
+  guest marker line cannot break out of its quoting.
+- The scheduler artifact is preflighted before any VM exists (readable regular
+  file, bounded size) and refuses with a precise reason.
+- `sched_ext` state parsing moved to `src/core/sched_ext_state.zig` with host
+  tests: only the settled `enabled` state counts, a transient `enabling` does
+  not, and an unreadable rejection counter is never assumed zero.
+- The guest script creates the tracefs mountpoint, so capture works on images
+  that do not ship `/sys/kernel/tracing`.
+
+### Verified on KVM
+
+- The sched_ext arm is exercised end to end against a kernel built with
+  `CONFIG_SCHED_CLASS_EXT=y`: a minimal FIFO scheduler built from that kernel's
+  own BTF enables, keeps `nr_rejected` at zero across the workload, is stopped
+  and unregisters cleanly, and the run decides PASS with `scheduler.json`
+  recording `{"enabled":true,"nr_rejected":0,"state":"enabled"}`.
+- The same arm refuses (exit 4, no `compare.json`) against a kernel without
+  sched_ext, and against a scheduler that cannot load or that the kernel ejects.
+- `qa/sched_ext_smoke.sh` + `./tools/zig build sched-ext-smoke` package this as
+  a repeatable host gate that skips when its (unshipped) artifacts are absent.
+
+### A real sched_ext scheduler
+
+- `scx_bpfland` v1.0.20 was built for the lab kernel (its vmlinux.h, an
+  `scx_bpf_error` shim, LLC affinity degraded) and run as a candidate arm. It
+  enables, keeps `nr_rejected` at zero, and unregisters cleanly.
+- EEVDF vs `scx_bpfland`, 3 interleaved runs, 2 deadline threads at 1 ms under
+  4 load threads: median wake-to-run 66 us -> 766 us, missed deadlines
+  87 -> 3905, p99 1408 us -> 1761 us, decision FAIL. A scheduler that suits
+  interactive latency loses badly on millisecond deadlines, which is exactly
+  what the lab is for.
+- `qa/sched_ext_smoke.sh` accepts PASS *or* FAIL: it verifies the scheduler
+  lifecycle and that a decision was reached, not that the scheduler wins.
+
+### Verified this round
+
+- `qa/sched_ext_smoke.sh` now proves **two** schedulers: `scx_bpfland` and the
+  in-repo `xsprof_fifo`, each reaching `enabled` with zero ejections.
+- Scheduler compatibility is measured, not assumed. At the pinned scx v1.0.20,
+  `xsprof_fifo` and `scx_bpfland` load; `scx_lavd`, `scx_flash`, `scx_p2dq` and
+  `scx_tickless` build but fail with a skeleton-level `EINVAL` that names no
+  program. Degrading the shared per-CPU symbol accessors was tried and did not
+  change the outcome, so it was reverted rather than shipped.
+- `scx_lavd`, `scx_flash`, `scx_p2dq` and `scx_tickless` build via
+  `lab/scx/build.sh` and are documented as not loading here.
+
+### Changed
+
+- `qa/lab_smoke.sh` asserts the v2 workload schema, bounded and deadline-ordered
+  outliers, the steal block, and `compare.json`'s `steal` block.
+
 ## 2.0.0 — 2026-12-04
 
 Product pivot: `main` is now a reproducible two-arm A/B lab for Linux

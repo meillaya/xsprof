@@ -28,6 +28,20 @@ pub const Decision = enum {
     }
 };
 
+/// One retained worst-latency observation from the guest, decoded from
+/// `xsprof/workload/v2`. Evidence only: the decision compares aggregate
+/// percentiles, never individual outliers.
+pub const Outlier = struct {
+    /// The workload's thread slot (0..threads-1).
+    thread_id: u32,
+    /// The kernel thread id the capture records; attribution joins on this.
+    tid: u32,
+    cpu: u32,
+    deadline_ns: u64,
+    observed_ns: u64,
+    late_us: u64,
+};
+
 /// One evidence row, also persisted as `lab/evidence.jsonl`.
 pub const RunRow = struct {
     arm: scenario_mod.ArmKind,
@@ -42,6 +56,11 @@ pub const RunRow = struct {
     p999_us: u64,
     max_us: u64,
     elapsed_us: u64,
+    /// Retained worst observations (v2 documents only; empty for v1).
+    outliers: []const Outlier = &.{},
+    /// Guest-reported steal-time delta over the measured window. `null` when the
+    /// guest did not report a usable `/proc/stat` steal counter.
+    steal_delta_jiffies: ?u64 = null,
 };
 
 pub const ArmStats = struct {
@@ -60,6 +79,17 @@ pub const Deltas = struct {
     throughput_ratio: ?f64,
 };
 
+/// How many interleaved pairs survived the steal-time policy. Reported even
+/// when the policy is disabled so the reader can always tell whether gating
+/// ran.
+pub const StealReport = struct {
+    gated: bool,
+    clean_pairs: u32,
+    excluded_pairs: u32,
+    max_pair_delta_jiffies: u32,
+    min_clean_pairs: u32,
+};
+
 pub const Report = struct {
     decision: Decision,
     reasons: []const []const u8,
@@ -67,6 +97,7 @@ pub const Report = struct {
     candidate: ArmStats,
     deltas: Deltas,
     noise_p99_pct: f64,
+    steal: StealReport,
 };
 
 pub const Error = error{ MissingMetric, OutOfMemory };
@@ -83,7 +114,7 @@ fn pctDelta(candidate: u64, baseline: u64) f64 {
         @as(f64, @floatFromInt(denom)) * 100.0;
 }
 
-fn collectArm(rows: []const RunRow, arm: scenario_mod.ArmKind, stats: *ArmStats) Error!void {
+fn collectArm(rows: []const RunRow, arm: scenario_mod.ArmKind, clean: []const bool, stats: *ArmStats) Error!void {
     var p50s: [max_runs]u64 = undefined;
     var p99s: [max_runs]u64 = undefined;
     var p999s: [max_runs]u64 = undefined;
@@ -93,6 +124,7 @@ fn collectArm(rows: []const RunRow, arm: scenario_mod.ArmKind, stats: *ArmStats)
     var samples_total: u64 = 0;
     for (rows) |row| {
         if (row.arm != arm) continue;
+        if (row.run >= clean.len or !clean[row.run]) continue;
         if (count >= max_runs) return error.MissingMetric;
         if (row.samples == 0 or row.elapsed_us == 0) return error.MissingMetric;
         p50s[count] = row.p50_us;
@@ -115,12 +147,13 @@ fn collectArm(rows: []const RunRow, arm: scenario_mod.ArmKind, stats: *ArmStats)
     };
 }
 
-fn armSamples(rows: []const RunRow, arm: scenario_mod.ArmKind) ?struct { samples: u64, elapsed: u64 } {
+fn armSamples(rows: []const RunRow, arm: scenario_mod.ArmKind, clean: []const bool) ?struct { samples: u64, elapsed: u64 } {
     var samples: u64 = 0;
     var elapsed: u64 = 0;
     var count: u32 = 0;
     for (rows) |row| {
         if (row.arm != arm) continue;
+        if (row.run >= clean.len or !clean[row.run]) continue;
         samples += row.samples;
         elapsed += row.elapsed_us;
         count += 1;
@@ -129,16 +162,103 @@ fn armSamples(rows: []const RunRow, arm: scenario_mod.ArmKind) ?struct { samples
     return .{ .samples = samples / count, .elapsed = elapsed / count };
 }
 
+const Gate = struct {
+    clean: [max_runs + 1]bool = std.mem.zeroes([max_runs + 1]bool),
+    clean_pairs: u32 = 0,
+    excluded_pairs: u32 = 0,
+};
+
+/// Decide which interleaved pairs may enter the comparison. A pair is clean
+/// when the policy is disabled, or when both arms reported a steal delta and
+/// the two differ by no more than `max_pair_delta_jiffies`. A pair where either
+/// arm failed to report steal cannot be shown clean, so it is excluded.
+fn gatePairs(rows: []const RunRow, policy: scenario_mod.StealPolicy) Gate {
+    var gate: Gate = .{};
+    for (rows) |base| {
+        if (base.arm != .baseline) continue;
+        if (base.run == 0 or base.run > max_runs) continue;
+        var candidate: ?RunRow = null;
+        for (rows) |other| {
+            if (other.arm == .candidate and other.run == base.run) {
+                candidate = other;
+                break;
+            }
+        }
+        const cand = candidate orelse continue;
+        if (policy.max_pair_delta_jiffies == 0) {
+            gate.clean[base.run] = true;
+            gate.clean_pairs += 1;
+            continue;
+        }
+        const before = base.steal_delta_jiffies;
+        const after = cand.steal_delta_jiffies;
+        // Neither arm measured steal (an older guest, or a v1 document): that
+        // is no evidence of contamination, so the pair stays in. Exactly one
+        // measured is a broken comparison and is dropped.
+        if (before == null and after == null) {
+            gate.clean[base.run] = true;
+            gate.clean_pairs += 1;
+            continue;
+        }
+        if (before == null or after == null) {
+            gate.excluded_pairs += 1;
+            continue;
+        }
+        const difference = if (before.? > after.?) before.? - after.? else after.? - before.?;
+        if (difference <= policy.max_pair_delta_jiffies) {
+            gate.clean[base.run] = true;
+            gate.clean_pairs += 1;
+        } else {
+            gate.excluded_pairs += 1;
+        }
+    }
+    return gate;
+}
+
 /// Evaluate the scenario thresholds against the runs. `rows` must contain one
 /// row per arm/run (the orchestrator refuses a partial set before calling).
 pub fn evaluate(allocator: std.mem.Allocator, scenario: scenario_mod.Scenario, rows: []const RunRow) Error!Report {
     var reasons = std.ArrayList([]const u8).empty;
     errdefer reasons.deinit(allocator);
 
+    const gate = gatePairs(rows, scenario.steal_policy);
+    const steal_report = StealReport{
+        .gated = scenario.steal_policy.max_pair_delta_jiffies != 0,
+        .clean_pairs = gate.clean_pairs,
+        .excluded_pairs = gate.excluded_pairs,
+        .max_pair_delta_jiffies = scenario.steal_policy.max_pair_delta_jiffies,
+        .min_clean_pairs = scenario.steal_policy.min_clean_pairs,
+    };
+    if (steal_report.gated and steal_report.clean_pairs < scenario.steal_policy.min_clean_pairs) {
+        try reasons.append(allocator, try std.fmt.allocPrint(
+            allocator,
+            "{d} paired run(s) survived the {d}-jiffy steal policy; {d} clean pair(s) required",
+            .{ steal_report.clean_pairs, scenario.steal_policy.max_pair_delta_jiffies, scenario.steal_policy.min_clean_pairs },
+        ));
+        // Aggregate what is left so the report still shows the point estimates.
+        var empty_stats: ArmStats = .{ .runs = 0, .samples = 0, .missed = 0, .p50_us = 0, .p99_us = 0, .p999_us = 0, .max_us = 0 };
+        collectArm(rows, .baseline, &gate.clean, &empty_stats) catch {};
+        var candidate_stats: ArmStats = empty_stats;
+        collectArm(rows, .candidate, &gate.clean, &candidate_stats) catch {};
+        return .{
+            .decision = .inconclusive,
+            .reasons = try reasons.toOwnedSlice(allocator),
+            .baseline = empty_stats,
+            .candidate = candidate_stats,
+            .deltas = .{
+                .wakeup_p99_pct = pctDelta(candidate_stats.p99_us, empty_stats.p99_us),
+                .missed_deadlines = @as(i64, @intCast(candidate_stats.missed)) - @as(i64, @intCast(empty_stats.missed)),
+                .throughput_ratio = null,
+            },
+            .noise_p99_pct = 0,
+            .steal = steal_report,
+        };
+    }
+
     var baseline: ArmStats = undefined;
     var candidate: ArmStats = undefined;
-    try collectArm(rows, .baseline, &baseline);
-    try collectArm(rows, .candidate, &candidate);
+    try collectArm(rows, .baseline, &gate.clean, &baseline);
+    try collectArm(rows, .candidate, &gate.clean, &candidate);
     if (baseline.runs != candidate.runs) return error.MissingMetric;
 
     // Mark-down output wants the individual p99 spread for the noise floor.
@@ -146,6 +266,7 @@ pub fn evaluate(allocator: std.mem.Allocator, scenario: scenario_mod.Scenario, r
     var base_count: usize = 0;
     for (rows) |row| {
         if (row.arm != .baseline) continue;
+        if (row.run >= gate.clean.len or !gate.clean[row.run]) continue;
         baseline_p99s[base_count] = row.p99_us;
         base_count += 1;
     }
@@ -161,8 +282,8 @@ pub fn evaluate(allocator: std.mem.Allocator, scenario: scenario_mod.Scenario, r
     const p99_delta = pctDelta(candidate.p99_us, baseline.p99_us);
 
     var throughput_ratio: ?f64 = null;
-    const base_tp = armSamples(rows, .baseline);
-    const cand_tp = armSamples(rows, .candidate);
+    const base_tp = armSamples(rows, .baseline, &gate.clean);
+    const cand_tp = armSamples(rows, .candidate, &gate.clean);
     if (base_tp != null and cand_tp != null) {
         const base_rate = @as(f64, @floatFromInt(base_tp.?.samples)) / @as(f64, @floatFromInt(base_tp.?.elapsed));
         const cand_rate = @as(f64, @floatFromInt(cand_tp.?.samples)) / @as(f64, @floatFromInt(cand_tp.?.elapsed));
@@ -182,6 +303,7 @@ pub fn evaluate(allocator: std.mem.Allocator, scenario: scenario_mod.Scenario, r
             .candidate = candidate,
             .deltas = .{ .wakeup_p99_pct = p99_delta, .missed_deadlines = @as(i64, @intCast(candidate.missed)) - @as(i64, @intCast(baseline.missed)), .throughput_ratio = throughput_ratio },
             .noise_p99_pct = 0,
+            .steal = steal_report,
         };
     }
 
@@ -241,6 +363,7 @@ pub fn evaluate(allocator: std.mem.Allocator, scenario: scenario_mod.Scenario, r
             .throughput_ratio = throughput_ratio,
         },
         .noise_p99_pct = noise_p99_pct,
+        .steal = steal_report,
     };
 }
 
@@ -258,6 +381,9 @@ fn scenarioWith(decide: scenario_mod.Decide) scenario_mod.Scenario {
         .workload = .{ .threads = 2, .period_us = 1000, .seconds = 2, .warmup_seconds = 0, .load_threads = 0 },
         .capture = null,
         .decide = decide,
+        // These cases are about the thresholds, not host noise: pin the
+        // pre-2.2 policy so a default change cannot silently rewrite them.
+        .steal_policy = .{ .max_pair_delta_jiffies = 0, .min_clean_pairs = 1 },
     };
 }
 
@@ -357,4 +483,119 @@ test "a missed-deadline breach fails even without a p99 regression" {
     };
     const report = try evaluate(allocator, scenario, &rows);
     try testing.expectEqual(Decision.fail, report.decision);
+}
+
+fn makeRowSteal(arm: scenario_mod.ArmKind, run: u32, p99: u64, steal: ?u64) RunRow {
+    var row = makeRow(arm, run, p99, 0, 2000);
+    row.steal_delta_jiffies = steal;
+    return row;
+}
+
+test "the steal policy drops a contaminated pair from both aggregates" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    var scenario = scenarioWith(.{ .wakeup_p99_max_regression_pct = 10, .missed_deadline_max = 0, .throughput_min_ratio = null });
+    defer scenario.arena.deinit();
+    scenario.steal_policy = .{ .max_pair_delta_jiffies = 4, .min_clean_pairs = 2 };
+
+    const rows = [_]RunRow{
+        makeRowSteal(.baseline, 1, 100, 10),
+        makeRowSteal(.candidate, 1, 101, 10),
+        // The contaminated pair: the candidate was descheduled far more often,
+        // and its p99 looks terrible. It must not reach the comparison.
+        makeRowSteal(.baseline, 2, 100, 10),
+        makeRowSteal(.candidate, 2, 900, 40),
+        makeRowSteal(.baseline, 3, 102, 10),
+        makeRowSteal(.candidate, 3, 103, 12),
+    };
+    const report = try evaluate(allocator, scenario, &rows);
+    try testing.expectEqual(Decision.pass, report.decision);
+    try testing.expectEqual(@as(u32, 2), report.steal.clean_pairs);
+    try testing.expectEqual(@as(u32, 1), report.steal.excluded_pairs);
+    try testing.expect(report.steal.gated);
+    try testing.expectEqual(@as(u32, 2), report.candidate.runs);
+    // The excluded run's 900 µs p99 would otherwise dominate the median.
+    try testing.expect(report.candidate.p99_us < 500);
+}
+
+test "a policy that leaves too few clean pairs is inconclusive" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    var scenario = scenarioWith(.{ .wakeup_p99_max_regression_pct = 10, .missed_deadline_max = 0, .throughput_min_ratio = null });
+    defer scenario.arena.deinit();
+    scenario.steal_policy = .{ .max_pair_delta_jiffies = 4, .min_clean_pairs = 2 };
+
+    const rows = [_]RunRow{
+        makeRowSteal(.baseline, 1, 100, 10),
+        makeRowSteal(.candidate, 1, 101, 10),
+        makeRowSteal(.baseline, 2, 100, 10),
+        makeRowSteal(.candidate, 2, 101, 60),
+    };
+    const report = try evaluate(allocator, scenario, &rows);
+    try testing.expectEqual(Decision.inconclusive, report.decision);
+    try testing.expectEqual(@as(u32, 1), report.steal.clean_pairs);
+    try testing.expect(std.mem.indexOf(u8, report.reasons[0], "steal policy") != null);
+}
+
+test "an unmeasured pair is kept, a half-measured pair is dropped" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    var scenario = scenarioWith(.{ .wakeup_p99_max_regression_pct = 10, .missed_deadline_max = 0, .throughput_min_ratio = null });
+    defer scenario.arena.deinit();
+    scenario.steal_policy = .{ .max_pair_delta_jiffies = 4, .min_clean_pairs = 1 };
+
+    const rows = [_]RunRow{
+        // Neither arm measured steal: no evidence of contamination.
+        makeRowSteal(.baseline, 1, 100, null),
+        makeRowSteal(.candidate, 1, 101, null),
+        // Only one arm measured: the comparison is unusable.
+        makeRowSteal(.baseline, 2, 100, 10),
+        makeRowSteal(.candidate, 2, 101, null),
+    };
+    const report = try evaluate(allocator, scenario, &rows);
+    try testing.expectEqual(@as(u32, 1), report.steal.clean_pairs);
+    try testing.expectEqual(@as(u32, 1), report.steal.excluded_pairs);
+    try testing.expectEqual(Decision.inconclusive, report.decision);
+}
+
+test "defaults gate host noise without any scenario opt-in" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    // scenarioWith pins the legacy policy; assert the shipped default instead.
+    try testing.expect(scenario_mod.default_max_pair_delta_jiffies > 0);
+    try testing.expect(scenario_mod.default_min_clean_pairs >= 2);
+    const rows = [_]RunRow{
+        makeRowSteal(.baseline, 1, 100, 10),
+        makeRowSteal(.candidate, 1, 101, 10),
+        makeRowSteal(.baseline, 2, 100, 10),
+        makeRowSteal(.candidate, 2, 101, 60),
+    };
+    var shipped = scenarioWith(.{ .wakeup_p99_max_regression_pct = 10, .missed_deadline_max = 0, .throughput_min_ratio = null });
+    shipped.steal_policy = .{};
+    const report = try evaluate(allocator, shipped, &rows);
+    try testing.expect(report.steal.gated);
+    try testing.expectEqual(@as(u32, 1), report.steal.excluded_pairs);
+    try testing.expectEqual(Decision.inconclusive, report.decision);
+}
+
+test "a disabled policy compares every pair" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    var scenario = scenarioWith(.{ .wakeup_p99_max_regression_pct = 10, .missed_deadline_max = 0, .throughput_min_ratio = null });
+    defer scenario.arena.deinit();
+    const rows = [_]RunRow{
+        makeRowSteal(.baseline, 1, 100, 10),
+        makeRowSteal(.candidate, 1, 101, 900),
+        makeRowSteal(.baseline, 2, 100, 10),
+        makeRowSteal(.candidate, 2, 101, 900),
+    };
+    const report = try evaluate(allocator, scenario, &rows);
+    try testing.expect(!report.steal.gated);
+    try testing.expectEqual(@as(u32, 2), report.steal.clean_pairs);
+    try testing.expectEqual(@as(u32, 0), report.steal.excluded_pairs);
 }
