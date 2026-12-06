@@ -24,6 +24,7 @@ test "ab scenario schema is canonical and every fixture validates" {
         "fixtures/ab/smoke.scenario.json",
         "fixtures/ab/contention.scenario.json",
         "fixtures/ab/sched-ext.scenario.json",
+        "fixtures/ab/scx-lavd.scenario.json",
     }) |path| {
         const fixture = try readFile(allocator, path);
         document.validateText(fixture) catch |err| {

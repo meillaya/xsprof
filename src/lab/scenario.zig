@@ -122,6 +122,9 @@ pub const Capture = struct {
 
 pub const Decide = struct {
     wakeup_p99_max_regression_pct: u32,
+    /// Optional p999 tail gate, using the same threshold-and-noise rule as
+    /// p99. Absent keeps the pre-2.3 decision unchanged.
+    wakeup_p999_max_regression_pct: ?u32 = null,
     missed_deadline_max: u64,
     throughput_min_ratio: ?f64,
 };
@@ -511,7 +514,7 @@ pub fn parse(allocator: std.mem.Allocator, text: []const u8, diag: *Diag) Error!
     }
 
     const decide_object = try expectObject(try field(parsed, "decide", diag), "decide", diag);
-    try checkFields(decide_object, &.{ "missed_deadline_max", "throughput_min_ratio", "wakeup_p99_max_regression_pct" }, "decide", diag);
+    try checkFields(decide_object, &.{ "missed_deadline_max", "throughput_min_ratio", "wakeup_p999_max_regression_pct", "wakeup_p99_max_regression_pct" }, "decide", diag);
     const missed_i = try intOf(try field(.{ .object = decide_object }, "missed_deadline_max", diag), "decide.missed_deadline_max", diag);
     if (missed_i < 0 or @as(u64, @intCast(missed_i)) > max_missed_deadline_max) {
         return fail(diag, "decide.missed_deadline_max must be 0..{d}", .{max_missed_deadline_max});
@@ -520,6 +523,13 @@ pub fn parse(allocator: std.mem.Allocator, text: []const u8, diag: *Diag) Error!
     if (regression_i < 0 or regression_i > max_regression_pct) {
         return fail(diag, "decide.wakeup_p99_max_regression_pct must be 0..{d}", .{max_regression_pct});
     }
+    const regression_p999: ?u32 = if (decide_object.get("wakeup_p999_max_regression_pct")) |value| blk: {
+        const p999_value = try intOf(value, "decide.wakeup_p999_max_regression_pct", diag);
+        if (p999_value < 0 or p999_value > max_regression_pct) {
+            return fail(diag, "decide.wakeup_p999_max_regression_pct must be 0..{d}", .{max_regression_pct});
+        }
+        break :blk @intCast(p999_value);
+    } else null;
     const throughput = if (decide_object.get("throughput_min_ratio")) |value|
         try ratioOf(value, "decide.throughput_min_ratio", diag)
     else
@@ -570,6 +580,7 @@ pub fn parse(allocator: std.mem.Allocator, text: []const u8, diag: *Diag) Error!
         .capture = capture,
         .decide = .{
             .wakeup_p99_max_regression_pct = @intCast(regression_i),
+            .wakeup_p999_max_regression_pct = regression_p999,
             .missed_deadline_max = @intCast(missed_i),
             .throughput_min_ratio = throughput,
         },
@@ -619,12 +630,18 @@ pub fn writeCanonical(w: *Writer, scenario: Scenario) Writer.Error!void {
     }
     var baseline_entries: [3]json.Entry = undefined;
     var candidate_entries: [3]json.Entry = undefined;
-    var decide_entries: [3]json.Entry = undefined;
+    var decide_entries: [4]json.Entry = undefined;
     var decide_count: usize = 0;
     decide_entries[decide_count] = .{ .key = "missed_deadline_max", .value = .{ .unsigned = scenario.decide.missed_deadline_max } };
     decide_count += 1;
     if (scenario.decide.throughput_min_ratio) |ratio| {
         decide_entries[decide_count] = .{ .key = "throughput_min_ratio", .value = .{ .float = ratio } };
+        decide_count += 1;
+    }
+    // Canonical keys are strictly ascending: "wakeup_p999..." sorts before
+    // "wakeup_p99..." because '9' < '_'.
+    if (scenario.decide.wakeup_p999_max_regression_pct) |value| {
+        decide_entries[decide_count] = .{ .key = "wakeup_p999_max_regression_pct", .value = .{ .unsigned = value } };
         decide_count += 1;
     }
     decide_entries[decide_count] = .{ .key = "wakeup_p99_max_regression_pct", .value = .{ .unsigned = scenario.decide.wakeup_p99_max_regression_pct } };
@@ -785,6 +802,39 @@ test "workload, capture, and decision bounds are enforced" {
     try testing.expect(std.mem.indexOf(u8, diag.message(), "period_us") != null);
 }
 
+test "the p999 tail gate parses, orders, and round-trips canonically" {
+    var diag: Diag = .{};
+    const text = "{\"baseline\":{\"kernel_lib\":\"a\"},\"candidate\":{\"kernel_lib\":\"b\"},\"decide\":{\"missed_deadline_max\":50,\"wakeup_p999_max_regression_pct\":30,\"wakeup_p99_max_regression_pct\":8},\"runs\":3,\"schema\":\"xsprof/ab-scenario/v1\",\"vm\":{\"cpus\":2,\"image\":\"alpine\",\"memory_mib\":1024},\"workload\":{\"load_threads\":0,\"period_us\":1000,\"seconds\":2,\"threads\":2,\"warmup_seconds\":0}}\n";
+    var scenario = try parse(testing.allocator, text, &diag);
+    defer scenario.deinit();
+    try testing.expectEqual(@as(?u32, 30), scenario.decide.wakeup_p999_max_regression_pct);
+
+    var buffer: [max_scenario_bytes + 128]u8 = undefined;
+    var w = Writer.fixed(&buffer);
+    try writeCanonical(&w, scenario);
+    try testing.expectEqualStrings(text, w.buffered());
+
+    // The canonical writer is caller-ordered: p999 must precede p99.
+    const p999_at = std.mem.indexOf(u8, w.buffered(), "wakeup_p999_max_regression_pct").?;
+    const p99_at = std.mem.indexOf(u8, w.buffered(), "\"wakeup_p99_max_regression_pct\"").?;
+    try testing.expect(p999_at < p99_at);
+
+    for ([_][]const u8{ "-1", "1001" }) |bad| {
+        const replacement = try std.fmt.allocPrint(testing.allocator, "\"wakeup_p999_max_regression_pct\":{s}", .{bad});
+        defer testing.allocator.free(replacement);
+        const invalid = try std.mem.replaceOwned(
+            u8,
+            testing.allocator,
+            text,
+            "\"wakeup_p999_max_regression_pct\":30",
+            replacement,
+        );
+        defer testing.allocator.free(invalid);
+        try testing.expectError(error.InvalidScenario, parse(testing.allocator, invalid, &diag));
+        try testing.expect(std.mem.indexOf(u8, diag.message(), "wakeup_p999_max_regression_pct") != null);
+    }
+}
+
 test "duplicate mutation ids and keys are refused" {
     var diag: Diag = .{};
     const text = "{\"baseline\":{\"kernel_lib\":\"a\",\"mutations\":[{\"id\":\"m1\",\"key\":\"vm.swappiness\",\"kind\":\"sysctl\",\"value\":\"1\"},{\"id\":\"m1\",\"key\":\"vm.overcommit_memory\",\"kind\":\"sysctl\",\"value\":\"1\"}]},\"candidate\":{\"kernel_lib\":\"b\"},\"decide\":{\"missed_deadline_max\":0,\"wakeup_p99_max_regression_pct\":5},\"runs\":3,\"schema\":\"xsprof/ab-scenario/v1\",\"vm\":{\"cpus\":2,\"image\":\"alpine\",\"memory_mib\":1024},\"workload\":{\"period_us\":1000,\"seconds\":2,\"threads\":2,\"warmup_seconds\":0}}";
@@ -875,6 +925,7 @@ test "every committed fixture round-trips through the canonical writer" {
         "fixtures/ab/smoke.scenario.json",
         "fixtures/ab/contention.scenario.json",
         "fixtures/ab/sched-ext.scenario.json",
+        "fixtures/ab/scx-lavd.scenario.json",
     };
     for (fixtures) |path| {
         const text = try readFixture(testing.allocator, path);

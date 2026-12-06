@@ -75,6 +75,8 @@ pub const ArmStats = struct {
 
 pub const Deltas = struct {
     wakeup_p99_pct: f64,
+    /// Present only when the scenario enables the p999 tail gate.
+    wakeup_p999_pct: ?f64 = null,
     missed_deadlines: i64,
     throughput_ratio: ?f64,
 };
@@ -97,6 +99,8 @@ pub const Report = struct {
     candidate: ArmStats,
     deltas: Deltas,
     noise_p99_pct: f64,
+    /// Present only when the scenario enables the p999 tail gate.
+    noise_p999_pct: ?f64 = null,
     steal: StealReport,
 };
 
@@ -112,6 +116,28 @@ fn pctDelta(candidate: u64, baseline: u64) f64 {
     const denom = @max(baseline, 1);
     return (@as(f64, @floatFromInt(candidate)) - @as(f64, @floatFromInt(baseline))) /
         @as(f64, @floatFromInt(denom)) * 100.0;
+}
+
+/// Run-to-run spread of one metric for one arm, as a percentage of its
+/// median. Used for the p99 and p999 noise floors.
+fn spreadPct(rows: []const RunRow, arm: scenario_mod.ArmKind, clean: []const bool, comptime field: []const u8, median_value: u64) f64 {
+    var values: [max_runs]u64 = undefined;
+    var count: usize = 0;
+    for (rows) |row| {
+        if (row.arm != arm) continue;
+        if (row.run >= clean.len or !clean[row.run]) continue;
+        values[count] = @field(row, field);
+        count += 1;
+    }
+    if (count == 0) return 0;
+    var min = values[0];
+    var max = values[0];
+    for (values[0..count]) |value| {
+        min = @min(min, value);
+        max = @max(max, value);
+    }
+    return (@as(f64, @floatFromInt(max)) - @as(f64, @floatFromInt(min))) /
+        @as(f64, @floatFromInt(@max(median_value, 1))) * 100.0;
 }
 
 fn collectArm(rows: []const RunRow, arm: scenario_mod.ArmKind, clean: []const bool, stats: *ArmStats) Error!void {
@@ -261,25 +287,16 @@ pub fn evaluate(allocator: std.mem.Allocator, scenario: scenario_mod.Scenario, r
     try collectArm(rows, .candidate, &gate.clean, &candidate);
     if (baseline.runs != candidate.runs) return error.MissingMetric;
 
-    // Mark-down output wants the individual p99 spread for the noise floor.
-    var baseline_p99s: [max_runs]u64 = undefined;
-    var base_count: usize = 0;
-    for (rows) |row| {
-        if (row.arm != .baseline) continue;
-        if (row.run >= gate.clean.len or !gate.clean[row.run]) continue;
-        baseline_p99s[base_count] = row.p99_us;
-        base_count += 1;
-    }
-    const p99_median = baseline.p99_us;
-    var p99_min = baseline_p99s[0];
-    var p99_max = baseline_p99s[0];
-    for (baseline_p99s[0..base_count]) |value| {
-        p99_min = @min(p99_min, value);
-        p99_max = @max(p99_max, value);
-    }
-    const noise_p99_pct = (@as(f64, @floatFromInt(p99_max)) - @as(f64, @floatFromInt(p99_min))) /
-        @as(f64, @floatFromInt(@max(p99_median, 1))) * 100.0;
+    const noise_p99_pct = spreadPct(rows, .baseline, &gate.clean, "p99_us", baseline.p99_us);
     const p99_delta = pctDelta(candidate.p99_us, baseline.p99_us);
+    // The optional p999 gate carries its own spread and delta; both stay null
+    // unless the scenario asks for it, so existing evidence is byte-identical.
+    var p999_delta: ?f64 = null;
+    var noise_p999_pct: ?f64 = null;
+    if (scenario.decide.wakeup_p999_max_regression_pct != null) {
+        noise_p999_pct = spreadPct(rows, .baseline, &gate.clean, "p999_us", baseline.p999_us);
+        p999_delta = pctDelta(candidate.p999_us, baseline.p999_us);
+    }
 
     var throughput_ratio: ?f64 = null;
     const base_tp = armSamples(rows, .baseline, &gate.clean);
@@ -345,10 +362,31 @@ pub fn evaluate(allocator: std.mem.Allocator, scenario: scenario_mod.Scenario, r
             ));
         }
     }
+    if (scenario.decide.wakeup_p999_max_regression_pct) |p999_limit| {
+        const delta = p999_delta.?;
+        const noise = noise_p999_pct.?;
+        if (delta > @as(f64, @floatFromInt(p999_limit))) {
+            if (delta > noise) {
+                failed = true;
+                try reasons.append(allocator, try std.fmt.allocPrint(
+                    allocator,
+                    "candidate p999 wakeup latency regressed {d:.1}% (limit {d}%, baseline noise {d:.1}%)",
+                    .{ delta, p999_limit, noise },
+                ));
+            } else {
+                inconclusive = true;
+                try reasons.append(allocator, try std.fmt.allocPrint(
+                    allocator,
+                    "candidate p999 regression {d:.1}% is above the {d}% threshold but inside the {d:.1}% baseline noise floor",
+                    .{ delta, p999_limit, noise },
+                ));
+            }
+        }
+    }
     if (!failed and !inconclusive) {
         try reasons.append(allocator, try std.fmt.allocPrint(
             allocator,
-            "candidate stayed within the p99, missed-deadline and throughput thresholds",
+            "candidate stayed within the scenario thresholds",
             .{},
         ));
     }
@@ -359,10 +397,12 @@ pub fn evaluate(allocator: std.mem.Allocator, scenario: scenario_mod.Scenario, r
         .candidate = candidate,
         .deltas = .{
             .wakeup_p99_pct = p99_delta,
+            .wakeup_p999_pct = p999_delta,
             .missed_deadlines = @as(i64, @intCast(candidate.missed)) - @as(i64, @intCast(baseline.missed)),
             .throughput_ratio = throughput_ratio,
         },
         .noise_p99_pct = noise_p99_pct,
+        .noise_p999_pct = noise_p999_pct,
         .steal = steal_report,
     };
 }
@@ -402,6 +442,13 @@ fn makeRow(arm: scenario_mod.ArmKind, run: u32, p99: u64, missed: u64, samples: 
         .max_us = p99 + 20,
         .elapsed_us = 2_000_000,
     };
+}
+
+fn makeTailRow(arm: scenario_mod.ArmKind, run: u32, p99: u64, p999: u64) RunRow {
+    var row = makeRow(arm, run, p99, 0, 2000);
+    row.p999_us = p999;
+    row.max_us = p999 + 10;
+    return row;
 }
 
 test "a clean candidate passes and a large regression fails" {
@@ -598,4 +645,105 @@ test "a disabled policy compares every pair" {
     try testing.expect(!report.steal.gated);
     try testing.expectEqual(@as(u32, 2), report.steal.clean_pairs);
     try testing.expectEqual(@as(u32, 0), report.steal.excluded_pairs);
+}
+
+test "the p999 tail gate fails a regression beyond the baseline spread" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    var scenario = scenarioWith(.{
+        .wakeup_p99_max_regression_pct = 10,
+        .wakeup_p999_max_regression_pct = 30,
+        .missed_deadline_max = 0,
+        .throughput_min_ratio = null,
+    });
+    defer scenario.arena.deinit();
+    const rows = [_]RunRow{
+        makeTailRow(.baseline, 1, 100, 110),
+        makeTailRow(.candidate, 1, 100, 300),
+        makeTailRow(.baseline, 2, 100, 110),
+        makeTailRow(.candidate, 2, 100, 300),
+        makeTailRow(.baseline, 3, 100, 110),
+        makeTailRow(.candidate, 3, 100, 300),
+    };
+    const report = try evaluate(allocator, scenario, &rows);
+    try testing.expectEqual(Decision.fail, report.decision);
+    try testing.expect(report.deltas.wakeup_p999_pct != null);
+    var mentions_p999 = false;
+    for (report.reasons) |reason| {
+        if (std.mem.indexOf(u8, reason, "p999") != null) mentions_p999 = true;
+    }
+    try testing.expect(mentions_p999);
+}
+
+test "p999 above the limit but inside the baseline noise is inconclusive" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    var scenario = scenarioWith(.{
+        .wakeup_p99_max_regression_pct = 10,
+        .wakeup_p999_max_regression_pct = 30,
+        .missed_deadline_max = 0,
+        .throughput_min_ratio = null,
+    });
+    defer scenario.arena.deinit();
+    const rows = [_]RunRow{
+        makeTailRow(.baseline, 1, 100, 100),
+        makeTailRow(.candidate, 1, 100, 300),
+        makeTailRow(.baseline, 2, 100, 200),
+        makeTailRow(.candidate, 2, 100, 300),
+        makeTailRow(.baseline, 3, 100, 300),
+        makeTailRow(.candidate, 3, 100, 300),
+    };
+    const report = try evaluate(allocator, scenario, &rows);
+    // Baseline p999 median 200, spread 100%; candidate 300 is +50%.
+    try testing.expectEqual(Decision.inconclusive, report.decision);
+    try testing.expect(report.noise_p999_pct != null and report.noise_p999_pct.? == 100.0);
+}
+
+test "the tail gate is off by default and p999 evidence stays empty" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    var scenario = scenarioWith(.{
+        .wakeup_p99_max_regression_pct = 10,
+        .missed_deadline_max = 0,
+        .throughput_min_ratio = null,
+    });
+    defer scenario.arena.deinit();
+    const rows = [_]RunRow{
+        makeTailRow(.baseline, 1, 100, 110),
+        makeTailRow(.candidate, 1, 100, 300),
+        makeTailRow(.baseline, 2, 100, 110),
+        makeTailRow(.candidate, 2, 100, 300),
+        makeTailRow(.baseline, 3, 100, 110),
+        makeTailRow(.candidate, 3, 100, 300),
+    };
+    const report = try evaluate(allocator, scenario, &rows);
+    try testing.expectEqual(Decision.pass, report.decision);
+    try testing.expectEqual(@as(?f64, null), report.deltas.wakeup_p999_pct);
+    try testing.expectEqual(@as(?f64, null), report.noise_p999_pct);
+}
+
+test "a p99 failure stays a failure when the tail passes" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    var scenario = scenarioWith(.{
+        .wakeup_p99_max_regression_pct = 10,
+        .wakeup_p999_max_regression_pct = 30,
+        .missed_deadline_max = 0,
+        .throughput_min_ratio = null,
+    });
+    defer scenario.arena.deinit();
+    const rows = [_]RunRow{
+        makeTailRow(.baseline, 1, 100, 110),
+        makeTailRow(.candidate, 1, 200, 120),
+        makeTailRow(.baseline, 2, 100, 110),
+        makeTailRow(.candidate, 2, 200, 120),
+        makeTailRow(.baseline, 3, 100, 110),
+        makeTailRow(.candidate, 3, 200, 120),
+    };
+    const report = try evaluate(allocator, scenario, &rows);
+    try testing.expectEqual(Decision.fail, report.decision);
 }

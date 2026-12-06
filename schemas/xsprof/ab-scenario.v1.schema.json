@@ -157,6 +157,11 @@
           "minimum": 0,
           "maximum": 1
         },
+        "wakeup_p999_max_regression_pct": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 1000
+        },
         "wakeup_p99_max_regression_pct": {
           "type": "integer",
           "minimum": 0,

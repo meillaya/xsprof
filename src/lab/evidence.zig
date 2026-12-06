@@ -150,16 +150,43 @@ pub fn writeCompare(io: std.Io, allocator: std.mem.Allocator, lab_dir: []const u
     for (report.reasons, 0..) |reason, index| reason_values[index] = .{ .string = reason };
     var baseline_entries: [7]json.Entry = undefined;
     var candidate_entries: [7]json.Entry = undefined;
-    const deltas = [_]json.Entry{
-        .{ .key = "missed_deadlines", .value = .{ .integer = report.deltas.missed_deadlines } },
-        .{ .key = "throughput_ratio", .value = optFloat(report.deltas.throughput_ratio) },
-        .{ .key = "wakeup_p99_pct", .value = .{ .float = report.deltas.wakeup_p99_pct } },
-    };
-    const thresholds = [_]json.Entry{
-        .{ .key = "missed_deadline_max", .value = .{ .unsigned = scenario.decide.missed_deadline_max } },
-        .{ .key = "throughput_min_ratio", .value = optFloat(scenario.decide.throughput_min_ratio) },
-        .{ .key = "wakeup_p99_max_regression_pct", .value = .{ .unsigned = scenario.decide.wakeup_p99_max_regression_pct } },
-    };
+    // Keys are strictly ascending; p999 sorts before p99. The p999 entries are
+    // present only when the scenario enables the tail gate, so an existing
+    // compare document stays byte-identical.
+    var deltas: [4]json.Entry = undefined;
+    var deltas_count: usize = 0;
+    deltas[deltas_count] = .{ .key = "missed_deadlines", .value = .{ .integer = report.deltas.missed_deadlines } };
+    deltas_count += 1;
+    deltas[deltas_count] = .{ .key = "throughput_ratio", .value = optFloat(report.deltas.throughput_ratio) };
+    deltas_count += 1;
+    if (report.deltas.wakeup_p999_pct) |value| {
+        deltas[deltas_count] = .{ .key = "wakeup_p999_pct", .value = .{ .float = value } };
+        deltas_count += 1;
+    }
+    deltas[deltas_count] = .{ .key = "wakeup_p99_pct", .value = .{ .float = report.deltas.wakeup_p99_pct } };
+    deltas_count += 1;
+
+    var thresholds: [4]json.Entry = undefined;
+    var thresholds_count: usize = 0;
+    thresholds[thresholds_count] = .{ .key = "missed_deadline_max", .value = .{ .unsigned = scenario.decide.missed_deadline_max } };
+    thresholds_count += 1;
+    thresholds[thresholds_count] = .{ .key = "throughput_min_ratio", .value = optFloat(scenario.decide.throughput_min_ratio) };
+    thresholds_count += 1;
+    if (scenario.decide.wakeup_p999_max_regression_pct) |value| {
+        thresholds[thresholds_count] = .{ .key = "wakeup_p999_max_regression_pct", .value = .{ .unsigned = value } };
+        thresholds_count += 1;
+    }
+    thresholds[thresholds_count] = .{ .key = "wakeup_p99_max_regression_pct", .value = .{ .unsigned = scenario.decide.wakeup_p99_max_regression_pct } };
+    thresholds_count += 1;
+
+    var noise_entries: [2]json.Entry = undefined;
+    var noise_count: usize = 0;
+    if (report.noise_p999_pct) |value| {
+        noise_entries[noise_count] = .{ .key = "wakeup_p999_pct", .value = .{ .float = value } };
+        noise_count += 1;
+    }
+    noise_entries[noise_count] = .{ .key = "wakeup_p99_pct", .value = .{ .float = report.noise_p99_pct } };
+    noise_count += 1;
     const steal = [_]json.Entry{
         .{ .key = "clean_pairs", .value = .{ .unsigned = report.steal.clean_pairs } },
         .{ .key = "excluded_pairs", .value = .{ .unsigned = report.steal.excluded_pairs } },
@@ -171,15 +198,13 @@ pub fn writeCompare(io: std.Io, allocator: std.mem.Allocator, lab_dir: []const u
         .{ .key = "baseline", .value = statsValue(report.baseline, &baseline_entries) },
         .{ .key = "candidate", .value = statsValue(report.candidate, &candidate_entries) },
         .{ .key = "decision", .value = .{ .string = report.decision.upper() } },
-        .{ .key = "deltas", .value = .{ .object = &deltas } },
+        .{ .key = "deltas", .value = .{ .object = deltas[0..deltas_count] } },
         .{ .key = "host_mutation", .value = .{ .boolean = false } },
-        .{ .key = "noise", .value = .{ .object = &.{
-            .{ .key = "wakeup_p99_pct", .value = .{ .float = report.noise_p99_pct } },
-        } } },
+        .{ .key = "noise", .value = .{ .object = noise_entries[0..noise_count] } },
         .{ .key = "reasons", .value = .{ .array = reason_values } },
         .{ .key = "schema", .value = .{ .string = "xsprof/ab-compare/v1" } },
         .{ .key = "steal", .value = .{ .object = &steal } },
-        .{ .key = "thresholds", .value = .{ .object = &thresholds } },
+        .{ .key = "thresholds", .value = .{ .object = thresholds[0..thresholds_count] } },
     } });
     try text.writer.writeByte('\n');
     try writeBytes(io, path, text.written());
@@ -208,6 +233,9 @@ pub fn writeReport(io: std.Io, allocator: std.mem.Allocator, out_dir: []const u8
         );
     }
     try w.print("\nBaseline p99 noise floor: {d:.1}%\n", .{report.noise_p99_pct});
+    if (report.noise_p999_pct) |noise| {
+        try w.print("Baseline p999 noise floor: {d:.1}%\n", .{noise});
+    }
     if (report.steal.gated) {
         try w.print(
             "Steal policy: {d} clean / {d} excluded pair(s) at a {d}-jiffy pair delta (need {d})\n",
@@ -217,6 +245,9 @@ pub fn writeReport(io: std.Io, allocator: std.mem.Allocator, out_dir: []const u8
         try w.print("Steal policy: off ({d} paired run(s) compared)\n", .{report.steal.clean_pairs});
     }
     try w.print("p99 delta: {d:.1}%\n", .{report.deltas.wakeup_p99_pct});
+    if (report.deltas.wakeup_p999_pct) |delta| {
+        try w.print("p999 delta: {d:.1}%\n", .{delta});
+    }
     try w.print("Missed-deadline delta: {d}\n", .{report.deltas.missed_deadlines});
     try w.writeAll("Throughput ratio: ");
     try fmtOptional(w, "{d:.3}", report.deltas.throughput_ratio);
@@ -356,4 +387,61 @@ test "compare document carries decision, deltas, noise, and thresholds" {
         else => return error.TestUnexpectedResult,
     };
     try testing.expect(noise == 2.0);
+    // The tail gate was not enabled: no p999 fields, so the document is
+    // byte-compatible with pre-2.3 evidence.
+    try testing.expect(root_object.get("deltas").?.object.get("wakeup_p999_pct") == null);
+    try testing.expect(root_object.get("noise").?.object.get("wakeup_p999_pct") == null);
+    try testing.expect(root_object.get("thresholds").?.object.get("wakeup_p999_max_regression_pct") == null);
+}
+
+test "compare and report carry the p999 tail gate when enabled" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const len = try tmp.dir.realPath(testing.io, &buffer);
+    const root = try allocator.dupe(u8, buffer[0..len]);
+    var scenario = scenario_mod.Scenario{
+        .arena = std.heap.ArenaAllocator.init(testing.allocator),
+        .runs = 3,
+        .image = "alpine",
+        .cpus = 2,
+        .memory_mib = 1024,
+        .baseline = .{ .kernel_lib = "a", .mutations = &.{} },
+        .candidate = .{ .kernel_lib = "b", .mutations = &.{} },
+        .workload = .{ .threads = 2, .period_us = 1000, .seconds = 2, .warmup_seconds = 0, .load_threads = 0 },
+        .capture = null,
+        .decide = .{ .wakeup_p99_max_regression_pct = 10, .wakeup_p999_max_regression_pct = 30, .missed_deadline_max = 0, .throughput_min_ratio = null },
+    };
+    defer scenario.arena.deinit();
+    const report = decision.Report{
+        .decision = .fail,
+        .reasons = &.{"candidate p999 wakeup latency regressed 50.0%"},
+        .baseline = .{ .runs = 3, .samples = 2000, .missed = 0, .p50_us = 10, .p99_us = 100, .p999_us = 150, .max_us = 200 },
+        .candidate = .{ .runs = 3, .samples = 1999, .missed = 0, .p50_us = 11, .p99_us = 101, .p999_us = 225, .max_us = 300 },
+        .deltas = .{ .wakeup_p99_pct = 1.0, .wakeup_p999_pct = 50.0, .missed_deadlines = 0, .throughput_ratio = null },
+        .noise_p99_pct = 2.0,
+        .noise_p999_pct = 10.0,
+        .steal = .{ .gated = false, .clean_pairs = 3, .excluded_pairs = 0, .max_pair_delta_jiffies = 0, .min_clean_pairs = 1 },
+    };
+    try writeCompare(testing.io, allocator, root, scenario, report);
+    const path = try std.fmt.allocPrint(allocator, "{s}/compare.json", .{root});
+    const text = try std.Io.Dir.cwd().readFileAlloc(testing.io, path, allocator, .limited(64 * 1024));
+    const parsed = try std.json.parseFromSlice(std.json.Value, allocator, text, .{});
+    const root_object = parsed.value.object;
+    try testing.expect(root_object.get("deltas").?.object.get("wakeup_p999_pct") != null);
+    try testing.expect(root_object.get("noise").?.object.get("wakeup_p999_pct") != null);
+    try testing.expect(root_object.get("thresholds").?.object.get("wakeup_p999_max_regression_pct") != null);
+    // Keys are ascending: p999 precedes p99 in the serialized text.
+    const p999_at = std.mem.indexOf(u8, text, "\"wakeup_p999_pct\"").?;
+    const p99_at = std.mem.indexOf(u8, text, "\"wakeup_p99_pct\"").?;
+    try testing.expect(p999_at < p99_at);
+
+    try writeReport(testing.io, allocator, root, scenario, report);
+    const report_path = try std.fmt.allocPrint(allocator, "{s}/report.md", .{root});
+    const report_text = try std.Io.Dir.cwd().readFileAlloc(testing.io, report_path, allocator, .limited(64 * 1024));
+    try testing.expect(std.mem.indexOf(u8, report_text, "Baseline p999 noise floor: 10.0%") != null);
+    try testing.expect(std.mem.indexOf(u8, report_text, "p999 delta: 50.0%") != null);
 }
