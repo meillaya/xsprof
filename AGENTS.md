@@ -51,8 +51,12 @@ surface on `main`.
 ./tools/zig build              # CLI + static guest agent + static workload runner
 ./tools/zig build check        # fmt, lines, scripts, no-host-mutation, sizes, CLI smoke, tests
 ./tools/zig build check-ci     # check in the CI profile (no silent tool skips)
+./tools/zig build docs-links   # every relative Markdown link resolves
 ./tools/zig build test         # unit, schema, workload tests
 ./tools/zig build lab-smoke    # KVM-only two-arm host gate (never in CI)
+./tools/zig build sched-ext-smoke  # KVM scheduler lifecycle gate
+./tools/zig build bisect-demo      # KVM bisect gate
+./tools/zig build benchmark        # KVM benchmark run, evidence kept
 ./tools/zig build fmt-check
 ./tools/zig build lines
 ./tools/zig build script-syntax
@@ -77,13 +81,16 @@ smolvm, and the two kernel builds.
 - `schemas/xsprof/ab-scenario.v1.schema.json` — the scenario contract;
   `fixtures/ab/` — committed examples.
 - `qa/` — shell gates; `nix/` — the Nix package.
+- `docs/` — the reference documentation; `docs/README.md` is its index.
 - `lab/kernel/` — libkrunfw recipe owned by the kernel work; never edited here.
 
 ## Current phase
 
-Product 2.0.0: the two-arm A/B lab is the only surface. Prefer a working,
-well-evidenced release over preserving legacy profiler surfaces. When code and
-README disagree, fix the smaller error.
+Product 2.3.0: the two-arm A/B lab is the only surface, led by the sched_ext
+arm. Prefer a working, well-evidenced release over preserving legacy profiler
+surfaces. When code and README disagree, fix the smaller error.
 
-No separate documentation until the pilot proves the product. Re-run
-`./tools/zig build check` after any behavior change; `check-ci` before a release.
+`docs/` is the reference documentation and `README.md` is the front page; keep
+the index current and run `./tools/zig build docs-links` after adding a page.
+Re-run `./tools/zig build check` after any behavior change; `check-ci` before a
+release.

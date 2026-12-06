@@ -148,6 +148,10 @@ pub fn build(b: *std.Build) void {
 
     const check_ci = b.step("check-ci", "Full CI gate: check plus documentation links");
     check_ci.dependOn(check);
+    const docs_links = b.addSystemCommand(&.{ "sh", "qa/docs_links.sh" });
+    const docs_links_step = b.step("docs-links", "Check relative links in tracked markdown");
+    docs_links_step.dependOn(&docs_links.step);
+    check_ci.dependOn(&docs_links.step);
 
     // Host-only real gate: KVM, smolvm, both kernel builds. Never in CI.
     // Host-only: needs a CONFIG_SCHED_CLASS_EXT=y kernel and a matching
@@ -162,6 +166,12 @@ pub fn build(b: *std.Build) void {
     bisect_demo.step.dependOn(b.getInstallStep());
     const bisect_demo_step = b.step("bisect-demo", "KVM gate: bisect locates a known regression");
     bisect_demo_step.dependOn(&bisect_demo.step);
+
+    // Host-only: records a benchmark result and leaves its evidence behind.
+    const benchmark = b.addSystemCommand(&.{ "sh", "qa/benchmark.sh" });
+    benchmark.step.dependOn(b.getInstallStep());
+    const benchmark_step = b.step("benchmark", "KVM: run a benchmark scenario and keep its evidence");
+    benchmark_step.dependOn(&benchmark.step);
 
     const lab_smoke = b.addSystemCommand(&.{ "sh", "qa/lab_smoke.sh" });
     lab_smoke.step.dependOn(b.getInstallStep());

@@ -1,5 +1,53 @@
 # Changelog
 
+## 2.3.0 — 2026-12-06
+
+Productization: a sched_ext-first front page, a reusable KVM CI lane, a p999
+tail gate, and the documentation tree.
+
+### Added
+
+- `decide.wakeup_p999_max_regression_pct`: an optional tail gate using the same
+  threshold-and-noise rule as p99. It only escalates a verdict; when it is not
+  set, decisions and evidence stay byte-identical.
+- `qa/benchmark.sh` and `./tools/zig build benchmark`: run a committed
+  scenario through the real two-arm lab and keep its evidence under the
+  gitignored `lab/scx/build/bench/`.
+- `fixtures/ab/scx-lavd.scenario.json`: the EEVDF-vs-`scx_lavd` benchmark
+  scenario (both arms on the sched-ext kernel, `scx_lavd` as the candidate).
+- `.github/workflows/kvm.yml` and `qa/kvm_ci.sh`: a reusable KVM gate for a
+  self-hosted runner. It builds missing kernels and schedulers, caches them by
+  exact recipe hash, and fails (rather than skips) when a runner prerequisite
+  is missing. Opt-in only: GitHub-hosted runners cannot run it and untrusted
+  pull requests never reach it.
+- `qa/docs_links.sh` and `./tools/zig build docs-links`: relative-link checking
+  for the documentation tree. `check-ci` now actually runs the documentation
+  gate its description promised.
+- `docs/`: the reference documentation tree — an intent index plus setup,
+  scenarios, sched_ext, evidence, bisect, performance, CI, architecture,
+  maintaining, and limitations pages.
+
+### Changed
+
+- The README leads with the sched_ext arm and the benchmark, moves the detail
+  into `docs/`, and records the measured EEVDF results. Two stale claims were
+  corrected: `lab/scx` applies **one** scheduler patch (the `scx_bpf_error`
+  part is a macro, not a patch), and the Zig line count is about 11k, not 8k.
+- Version 2.3.0.
+
+### Verified
+
+- `./tools/zig build check`, `check-ci`, and `test` pass; the docs link gate
+  checks the tree.
+- `qa/sched_ext_smoke.sh` with `scx_lavd` passes; `qa/bisect_demo.sh` finds the
+  known regression; `qa/kvm_ci.sh` passes locally.
+- EEVDF vs `scx_lavd` was attempted four times on this host (5, 5, 7, and 5
+  runs with a looser pair policy). The host was IO-saturated and the steal
+  gate left 0, 1, 1, and 1 clean pairs, so every attempt was `INCONCLUSIVE`.
+  That is the gate working: no verdict was invented. The recorded
+  EEVDF-vs-`scx_bpfland` result (FAIL, 66 µs → 766 µs median, missed 87 →
+  3905) remains the concrete scheduler delta.
+
 ## 2.2.0 — 2026-12-06
 
 The three-pillar release: a sched_ext arm that works from a clean checkout,
